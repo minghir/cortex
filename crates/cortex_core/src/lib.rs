@@ -2,11 +2,13 @@ pub mod config;
 pub mod indexer;
 pub mod rag_chat;
 pub mod types;
+pub mod vengine_store;
+
+pub use vengine_store::{VChatMessage, VEngineStore, VMemoryHit, VSourceFile};
 
 use cortex_parser::parser_for_project_type;
 use indexer::{CodeIndexer, IndexStats};
 use rag_chat::{ApiChatReply, RagChat};
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::path::Path;
 use types::{ChatHistoryEntryDto, ProjectDto, RemoteFilePayload};
 
@@ -14,19 +16,40 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Clone)]
 pub struct CortexEngine {
-    pool: PgPool,
+    store: VEngineStore,
 }
 
 impl CortexEngine {
-    /// Returnează lista tuturor proiectelor înregistrate în baza de date.
-    pub async fn list_projects(&self) -> Result<Vec<ProjectDto>, BoxError> {
-        let rows = sqlx::query(
-            "SELECT id, name, project_type, root_path, git_remote FROM brain.projects ORDER BY id DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+    /// Inițializează motorul vEngine local (`libvengine.dll` + fișier `.vdb`)
+    pub fn open<P: AsRef<Path>, Q: AsRef<Path>>(dll_path: P, db_path: Q) -> Result<Self, BoxError> {
+        let store = VEngineStore::open(dll_path, db_path)
+            .map_err(|e| -> BoxError { e.into() })?;
+        Ok(Self { store })
+    }
 
-        Ok(rows.iter().map(row_to_project).collect())
+    /// Citește `VENGINE_DLL_PATH` / `VENGINE_DB_PATH` din `.env` (cu fallback-uri implicite)
+    pub fn connect(db_path_override: Option<&str>) -> Result<Self, BoxError> {
+        let _ = dotenvy::dotenv();
+        let dll_path = std::env::var("VENGINE_DLL_PATH")
+            .unwrap_or_else(|_| "libvengine.dll".to_string());
+        let db_path = match db_path_override {
+            Some(p) if !p.trim().is_empty() => p.to_string(),
+            _ => std::env::var("VENGINE_DB_PATH")
+                .unwrap_or_else(|_| "data/cortex_brain.vdb".to_string()),
+        };
+        Self::open(dll_path, db_path)
+    }
+
+    pub fn from_store(store: VEngineStore) -> Self {
+        Self { store }
+    }
+
+    pub fn store(&self) -> &VEngineStore {
+        &self.store
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectDto>, BoxError> {
+        self.store.list_projects().map_err(|e| e.into())
     }
 
     pub async fn update_project_root(
@@ -39,99 +62,37 @@ impl CortexEngine {
             .to_string_lossy()
             .into_owned();
 
-        let row = sqlx::query(
-            r#"
-            UPDATE brain.projects
-            SET root_path = $1
-            WHERE id = $2
-            RETURNING id, name, project_type, root_path, git_remote
-            "#,
-        )
-        .bind(&canon)
-        .bind(project_id)
-        .fetch_one(&self.pool)
-        .await?;
-
-        Ok(row_to_project(&row))
+        self.store
+            .update_project_root(project_id, &canon)
+            .map_err(|e| e.into())
     }
 
-        /// Încarcă ultimele `limit` mesaje din istoricul conversației unui proiect (în ordine cronologică).
-        pub async fn load_history(
-            &self,
-            project_id: i64,
-            limit: i64,
-        ) -> Result<Vec<ChatHistoryEntryDto>, Box<dyn std::error::Error + Send + Sync>> {
-            let rows = sqlx::query(
-                r#"
-                SELECT role, content
-                FROM brain.chat_history
-                WHERE project_id = $1
-                ORDER BY id DESC
-                LIMIT $2
-                "#,
-            )
-            .bind(project_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
+    pub async fn load_history(
+        &self,
+        project_id: i64,
+        limit: i64,
+    ) -> Result<Vec<ChatHistoryEntryDto>, BoxError> {
+        let msgs = self
+            .store
+            .load_chat_history(project_id, limit.max(0) as usize)
+            .map_err(|e| -> BoxError { e.into() })?;
 
-            let mut messages: Vec<ChatHistoryEntryDto> = rows
-                .into_iter()
-                .filter_map(|row| {
-                    let role: String = row.get("role");
-                    let content: String = row.get("content");
-                    if content.is_empty() {
-                        None
-                    } else {
-                        Some(ChatHistoryEntryDto { role, content })
-                    }
-                })
-                .collect();
-
-            messages.reverse();
-            Ok(messages)
-        }
-
-        /// Șterge tot istoricul conversației pentru proiectul specificat.
-        pub async fn clear_history(
-            &self,
-            project_id: i64,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            sqlx::query("DELETE FROM brain.chat_history WHERE project_id = $1")
-                .bind(project_id)
-                .execute(&self.pool)
-                .await?;
-
-            Ok(())
-    }
-    
-
-    /// Inițializează conexiunea PostgreSQL (citește DATABASE_URL din .env dacă nu e pasat explicit)
-    pub async fn connect(database_url: Option<&str>) -> Result<Self, BoxError> {
-        let _ = dotenvy::dotenv();
-        let url = match database_url {
-            Some(u) if !u.trim().is_empty() => u.to_string(),
-            _ => std::env::var("DATABASE_URL")
-                .map_err(|_| "DATABASE_URL lipsește din mediu sau .env")?,
-        };
-
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect(&url)
-            .await?;
-
-        Ok(Self { pool })
+        Ok(msgs
+            .into_iter()
+            .filter(|m| !m.content.is_empty())
+            .map(|m| ChatHistoryEntryDto {
+                role: m.role,
+                content: m.content,
+            })
+            .collect())
     }
 
-    pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+    pub async fn clear_history(&self, project_id: i64) -> Result<(), BoxError> {
+        self.store
+            .clear_chat_history(project_id)
+            .map_err(|e| e.into())
     }
 
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
-    /// Leagă sau creează un proiect pe baza folderului local (`root_path`)
     pub async fn resolve_or_create_project(
         &self,
         project_id: Option<i64>,
@@ -145,101 +106,72 @@ impl CortexEngine {
             .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())))
             .map(|p| p.to_string_lossy().into_owned());
 
+        let projects = self.store.list_projects().map_err(|e| -> BoxError { e.into() })?;
+
         if let Some(pid) = project_id {
-            if let Some(row) = sqlx::query(
-                "SELECT id, name, project_type, root_path, git_remote FROM brain.projects WHERE id = $1",
-            )
-            .bind(pid)
-            .fetch_optional(&self.pool)
-            .await?
-            {
-                return Ok(Some(row_to_project(&row)));
+            if let Some(found) = projects.iter().find(|p| p.id == pid) {
+                return Ok(Some(found.clone()));
             }
         }
 
         if let Some(ref rp) = canon_root {
-            if let Some(row) = sqlx::query(
-                "SELECT id, name, project_type, root_path, git_remote FROM brain.projects WHERE root_path = $1 LIMIT 1",
-            )
-            .bind(rp)
-            .fetch_optional(&self.pool)
-            .await?
-            {
-                return Ok(Some(row_to_project(&row)));
+            if let Some(found) = projects.iter().find(|p| p.root_path.as_deref() == Some(rp.as_str())) {
+                return Ok(Some(found.clone()));
             }
         }
 
         if let Some(proj_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(row) = sqlx::query(
-                "SELECT id, name, project_type, root_path, git_remote FROM brain.projects WHERE LOWER(name) = LOWER($1) LIMIT 1",
-            )
-            .bind(proj_name)
-            .fetch_optional(&self.pool)
-            .await?
+            if let Some(found) = projects
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(proj_name))
             {
-                return Ok(Some(row_to_project(&row)));
+                return Ok(Some(found.clone()));
             }
 
             if create_if_missing {
                 let ptype = project_type.unwrap_or("code");
-                let inserted = sqlx::query(
-                    r#"
-                    INSERT INTO brain.projects (name, project_type, root_path, git_remote)
-                    VALUES ($1, $2, $3, $4)
-                    RETURNING id, name, project_type, root_path, git_remote
-                    "#,
-                )
-                .bind(proj_name)
-                .bind(ptype)
-                .bind(&canon_root)
-                .bind(git_remote)
-                .fetch_one(&self.pool)
-                .await?;
-
-                return Ok(Some(row_to_project(&inserted)));
+                let created = self
+                    .store
+                    .add_project(proj_name, ptype, canon_root.as_deref(), git_remote)
+                    .map_err(|e| -> BoxError { e.into() })?;
+                return Ok(Some(created));
             }
         }
 
         Ok(None)
     }
 
-    /// Indexează incremental întregul director al proiectului de pe HDD
     pub async fn index_project_dir(&self, project_id: i64) -> Result<(), BoxError> {
-        let row = sqlx::query("SELECT project_type, root_path FROM brain.projects WHERE id = $1")
-            .bind(project_id)
-            .fetch_one(&self.pool)
-            .await?;
+        let project = self
+            .store
+            .get_project(project_id)
+            .ok_or("Proiectul nu a fost găsit")?;
+        let root_path = project
+            .root_path
+            .ok_or("Proiectul nu are root_path configurat")?;
 
-        let project_type: String = row.get("project_type");
-        let root_path: Option<String> = row.get("root_path");
-        let root_path = root_path.ok_or("Proiectul nu are root_path configurat")?;
-
-        let parser = parser_for_project_type(&project_type);
-        CodeIndexer::new(self.pool.clone())
+        let parser = parser_for_project_type(&project.project_type);
+        CodeIndexer::new(self.store.clone())
             .index_and_store(project_id, &root_path, parser.as_ref())
             .await
     }
 
-    /// Indexează incremental unul sau mai multe fișiere salvate în RED (`Ctrl+S`)
     pub async fn index_files(
         &self,
         project_id: i64,
         files: &[RemoteFilePayload],
     ) -> Result<IndexStats, BoxError> {
-        let project_type: String = sqlx::query_scalar(
-            "SELECT project_type FROM brain.projects WHERE id = $1",
-        )
-        .bind(project_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .unwrap_or_else(|| "code".to_string());
+        let project_type = self
+            .store
+            .get_project(project_id)
+            .map(|p| p.project_type)
+            .unwrap_or_else(|| "code".to_string());
 
-        CodeIndexer::new(self.pool.clone())
+        CodeIndexer::new(self.store.clone())
             .index_remote_files(project_id, files, &project_type)
             .await
     }
 
-    /// Întreabă AI-ul (citind automat fișierele live de pe HDD + contextul RAG)
     pub async fn ask(
         &self,
         project_id: i64,
@@ -249,7 +181,7 @@ impl CortexEngine {
         active_file: Option<RemoteFilePayload>,
         mentioned_files: Vec<RemoteFilePayload>,
     ) -> Result<ApiChatReply, BoxError> {
-        RagChat::new(self.pool.clone())
+        RagChat::new(self.store.clone())
             .ask_from_api(
                 project_id,
                 query,
@@ -259,15 +191,5 @@ impl CortexEngine {
                 mentioned_files,
             )
             .await
-    }
-}
-
-fn row_to_project(row: &sqlx::postgres::PgRow) -> ProjectDto {
-    ProjectDto {
-        id: row.get("id"),
-        name: row.get("name"),
-        project_type: row.get("project_type"),
-        root_path: row.try_get("root_path").ok().flatten(),
-        git_remote: row.try_get("git_remote").ok().flatten(),
     }
 }

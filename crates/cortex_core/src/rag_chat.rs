@@ -2,11 +2,10 @@ use crate::config::{gemini_api_key, gemini_chat_model, ollama_chat_model, ollama
 use crate::indexer::CodeIndexer;
 use crate::types::{RemoteFilePayload, TokenUsageDto};
 use cortex_parser::parser_for_project_type;
-use pgvector::Vector;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use crate::vengine_store::VEngineStore;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -146,28 +145,25 @@ const MAX_FULL_FILE_BYTES: usize = 65_000;
 const OLLAMA_NUM_CTX: u32 = 32_768;
 
 pub struct RagChat {
-    pool: PgPool,
+    store: VEngineStore,
     client: reqwest::Client,
 }
 
 impl RagChat {
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(store: VEngineStore) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        Self { pool, client }
+        Self { store, client }
     }
 
     async fn get_project_name(&self, project_id: i64) -> String {
-        sqlx::query_scalar::<_, String>("SELECT name FROM brain.projects WHERE id = $1")
-            .bind(project_id)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten()
+        self.store
+            .get_project(project_id)
+            .map(|p| p.name)
             .unwrap_or_else(|| format!("#{}", project_id))
     }
 
@@ -275,23 +271,17 @@ impl RagChat {
             return Ok(Vec::new());
         }
 
-        let root_path: Option<String> =
-            sqlx::query_scalar("SELECT root_path FROM brain.projects WHERE id = $1")
-                .bind(project_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .flatten();
-
-        let rows = sqlx::query("SELECT path FROM brain.source_files WHERE project_id = $1")
-            .bind(project_id)
-            .fetch_all(&self.pool)
-            .await?;
+        let root_path = self.store.get_project(project_id).and_then(|p| p.root_path);
+        let source_files = self
+            .store
+            .list_source_files(project_id)
+            .map_err(|e| -> BoxError { e.into() })?;
 
         let mut full_files = Vec::new();
         let mut seen_keys = HashSet::new();
 
-        for row in rows {
-            let path: String = row.get("path");
+        for sf in source_files {
+            let path = sf.path;
             let path_lower = path.replace('\\', "/").to_ascii_lowercase();
             let file_name = Path::new(&path_lower)
                 .file_name()
@@ -328,21 +318,13 @@ impl RagChat {
                     );
                     let formatted = format!("=== FIȘIER COMPLET: {} ===\n{}", path, content);
                     full_files.push((path, formatted));
-                } else {
-                    println!(
-                        "   ⚠️ Fișierul {} e prea mare pentru atașare integrală ({} bytes), folosesc chunk-urile RAG.",
-                        path,
-                        content.len()
-                    );
                 }
             }
         }
 
         for target in &targets {
             if let Some(content) = Self::read_from_project_disk(root_path.as_deref(), target) {
-                let disk_candidate = root_path
-                    .as_ref()
-                    .map(|root| Path::new(root).join(target));
+                let disk_candidate = root_path.as_ref().map(|root| Path::new(root).join(target));
                 let keys = Self::file_identity_keys(target, disk_candidate.as_deref());
                 if Self::already_seen_or_mark(&mut seen_keys, &keys) {
                     continue;
@@ -805,48 +787,28 @@ impl RagChat {
         project_id: i64,
         query_vector: Vec<f32>,
     ) -> Result<Vec<String>, BoxError> {
-        let vector = Vector::from(query_vector);
+        // Cerem top 64 candidați din vEngine și aplicăm exact aceeași diversificare pe tipuri/fișiere
+        let hits = self
+            .store
+            .search_memories(project_id, &query_vector, 64, 0.48)
+            .map_err(|e| -> BoxError { e.into() })?;
 
-        let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT ON (content)
-                content,
-                content_type,
-                (1 - (embedding_768 <=> $1)) AS similarity
-            FROM brain.memories
-            WHERE project_id = $2
-              AND embedding_768 IS NOT NULL
-            ORDER BY content, embedding_768 <=> $1
-            "#,
-        )
-        .bind(vector)
-        .bind(project_id)
-        .fetch_all(&self.pool)
-        .await?;
-
+        let mut seen_content = HashSet::new();
         let mut code_matches: Vec<(f64, String, String)> = Vec::new();
         let mut func_matches: Vec<(f64, String, String)> = Vec::new();
         let mut doc_matches: Vec<(f64, String, String)> = Vec::new();
 
-        for row in rows {
-            let similarity: f64 = row.get("similarity");
-            if similarity < 0.48 {
+        for hit in hits {
+            if !seen_content.insert(hit.content.clone()) {
                 continue;
             }
-            let content_type: String = row.get("content_type");
-            let content: String = row.get("content");
-
-            match content_type.as_str() {
-                "documentation" => doc_matches.push((similarity, content_type, content)),
-                "function" => func_matches.push((similarity, content_type, content)),
-                "source_code" => code_matches.push((similarity, content_type, content)),
+            match hit.content_type.as_str() {
+                "documentation" => doc_matches.push((hit.similarity, hit.content_type, hit.content)),
+                "function" => func_matches.push((hit.similarity, hit.content_type, hit.content)),
+                "source_code" => code_matches.push((hit.similarity, hit.content_type, hit.content)),
                 _ => {}
             }
         }
-
-        code_matches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-        func_matches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-        doc_matches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
 
         let selected_docs: Vec<_> = doc_matches.into_iter().take(1).collect();
         let selected_funcs: Vec<_> = func_matches.into_iter().take(2).collect();
@@ -963,47 +925,21 @@ impl RagChat {
         Ok(answer)
     }
 
-    async fn ensure_chat_history_table(&self) -> Result<(), BoxError> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS brain.chat_history (
-                id BIGSERIAL PRIMARY KEY,
-                project_id BIGINT NOT NULL REFERENCES brain.projects(id) ON DELETE CASCADE,
-                role VARCHAR(16) NOT NULL CHECK (role IN ('user', 'assistant')),
-                content TEXT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
+    
 
     async fn load_chat_history(&self, project_id: i64) -> Result<Vec<ChatMessage>, BoxError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT role, content
-            FROM brain.chat_history
-            WHERE project_id = $1
-            ORDER BY id DESC
-            LIMIT $2
-            "#,
-        )
-        .bind(project_id)
-        .bind(MAX_HISTORY_MESSAGES as i64)
-        .fetch_all(&self.pool)
-        .await?;
+        let msgs = self
+            .store
+            .load_chat_history(project_id, MAX_HISTORY_MESSAGES)
+            .map_err(|e| -> BoxError { e.into() })?;
 
-        let mut history: Vec<ChatMessage> = rows
+        Ok(msgs
             .into_iter()
-            .map(|row| ChatMessage {
-                role: row.get("role"),
-                content: row.get("content"),
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content,
             })
-            .collect();
-        history.reverse();
-        Ok(history)
+            .collect())
     }
 
     async fn save_chat_exchange(
@@ -1012,40 +948,17 @@ impl RagChat {
         user_prompt: &str,
         assistant_answer: &str,
     ) -> Result<(), BoxError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            r#"
-            INSERT INTO brain.chat_history (project_id, role, content)
-            VALUES ($1, 'user', $2), ($1, 'assistant', $3)
-            "#,
-        )
-        .bind(project_id)
-        .bind(user_prompt)
-        .bind(assistant_answer)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            r#"
-            DELETE FROM brain.chat_history
-            WHERE project_id = $1
-              AND id NOT IN (
-                  SELECT id
-                  FROM brain.chat_history
-                  WHERE project_id = $1
-                  ORDER BY id DESC
-                  LIMIT $2
-              )
-            "#,
-        )
-        .bind(project_id)
-        .bind(MAX_HISTORY_MESSAGES as i64)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        self.store
+            .append_chat(project_id, "user", user_prompt, MAX_HISTORY_MESSAGES)
+            .map_err(|e| -> BoxError { e.into() })?;
+        self.store
+            .append_chat(project_id, "assistant", assistant_answer, MAX_HISTORY_MESSAGES)
+            .map_err(|e| -> BoxError { e.into() })?;
+        self.store.save().map_err(|e| -> BoxError { e.into() })?;
         Ok(())
     }
 
+    /// Endpoint-ul apelat de `server.rs` (`POST /api/chat`) pentru clienții externi (ex. RED)
     /// Endpoint-ul apelat de `server.rs` (`POST /api/chat`) pentru clienții externi (ex. RED)
     pub async fn ask_from_api(
         &self,
@@ -1056,7 +969,6 @@ impl RagChat {
         active_file: Option<RemoteFilePayload>,
         mentioned_files: Vec<RemoteFilePayload>,
     ) -> Result<ApiChatReply, BoxError> {
-        self.ensure_chat_history_table().await?;
         let conversation_history = self.load_chat_history(project_id).await?;
 
         let active_provider = match LlmProvider::from_str(provider) {
@@ -1076,14 +988,10 @@ impl RagChat {
             .await
             .unwrap_or_else(|_| query.to_string());
 
-        let root_path: Option<String> =
-            sqlx::query_scalar("SELECT root_path FROM brain.projects WHERE id = $1")
-                .bind(project_id)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten()
-                .flatten();
+        let root_path: Option<String> = self
+            .store
+            .get_project(project_id)
+            .and_then(|p| p.root_path);
 
         let mut full_files: Vec<(String, String)> = Vec::new();
         let mut seen_keys: HashSet<String> = HashSet::new();
@@ -1172,7 +1080,7 @@ impl RagChat {
         Ok(ApiChatReply { answer, usage })
     }
 
-    async fn handle_command(
+   async fn handle_command(
         &self,
         input: &str,
         active_project_id: &mut i64,
@@ -1213,10 +1121,9 @@ impl RagChat {
             }
             "clear" => {
                 if words.len() == 2 && words[1].eq_ignore_ascii_case("hist") {
-                    sqlx::query("DELETE FROM brain.chat_history WHERE project_id = $1")
-                        .bind(*active_project_id)
-                        .execute(&self.pool)
-                        .await?;
+                    self.store
+                        .clear_chat_history(*active_project_id)
+                        .map_err(|e| -> BoxError { e.into() })?;
                     println!("Istoricul conversației pentru proiectul curent a fost șters.");
                 } else {
                     println!("Utilizare: clear hist");
@@ -1224,19 +1131,17 @@ impl RagChat {
                 Ok(true)
             }
             "projects" if words.len() == 1 => {
-                let rows = sqlx::query(
-                    "SELECT name, project_type FROM brain.projects ORDER BY name",
-                )
-                .fetch_all(&self.pool)
-                .await?;
+                let mut rows = self
+                    .store
+                    .list_projects()
+                    .map_err(|e| -> BoxError { e.into() })?;
+                rows.sort_by(|a, b| a.name.cmp(&b.name));
                 if rows.is_empty() {
                     println!("Nu există proiecte.");
                 } else {
                     println!("Proiecte:");
-                    for row in rows {
-                        let name: String = row.get("name");
-                        let ptype: String = row.get("project_type");
-                        println!("  - {} [{}]", name, ptype);
+                    for p in rows {
+                        println!("  - {} [{}]", p.name, p.project_type);
                     }
                 }
                 Ok(true)
@@ -1273,13 +1178,14 @@ impl RagChat {
                     return Ok(true);
                 }
 
-                let existing_id = sqlx::query_scalar::<_, i64>(
-                    "SELECT id FROM brain.projects WHERE LOWER(name) = LOWER($1)",
-                )
-                .bind(project_name)
-                .fetch_optional(&self.pool)
-                .await?;
-                if existing_id.is_some() {
+                let existing = self
+                    .store
+                    .list_projects()
+                    .map_err(|e| -> BoxError { e.into() })?
+                    .into_iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(project_name));
+
+                if existing {
                     println!(
                         "Proiectul '{}' există deja. Folosește 'reindex project {}'.",
                         project_name, project_name
@@ -1287,24 +1193,17 @@ impl RagChat {
                     return Ok(true);
                 }
 
-                let project_id = sqlx::query_scalar::<_, i64>(
-                    "INSERT INTO brain.projects (name, project_type, root_path) VALUES ($1, $2, $3) RETURNING id",
-                )
-                .bind(project_name)
-                .bind(&project_type)
-                .bind(&source_path)
-                .fetch_one(&self.pool)
-                .await?;
+                let created = self
+                    .store
+                    .add_project(project_name, &project_type, Some(&source_path), None)
+                    .map_err(|e| -> BoxError { e.into() })?;
 
                 let parser = parser_for_project_type(&project_type);
-                if let Err(error) = CodeIndexer::new(self.pool.clone())
-                    .reindex_and_store(project_id, &source_path, parser.as_ref())
+                if let Err(error) = CodeIndexer::new(self.store.clone())
+                    .reindex_and_store(created.id, &source_path, parser.as_ref())
                     .await
                 {
-                    sqlx::query("DELETE FROM brain.projects WHERE id = $1")
-                        .bind(project_id)
-                        .execute(&self.pool)
-                        .await?;
+                    let _ = self.store.delete_project(created.id);
                     return Err(io::Error::new(
                         io::ErrorKind::Other,
                         format!("Indexarea proiectului '{}' a eșuat: {}", project_name, error),
@@ -1312,7 +1211,7 @@ impl RagChat {
                     .into());
                 }
 
-                *active_project_id = project_id;
+                *active_project_id = created.id;
                 println!(
                     "Proiectul '{}' [{}] a fost adăugat, indexat și selectat pentru chat.",
                     project_name, project_type
@@ -1351,17 +1250,16 @@ impl RagChat {
                 }
 
                 let project_name = words[2..].join(" ");
-                let project = sqlx::query(
-                    "SELECT id, name FROM brain.projects WHERE LOWER(name) = LOWER($1)",
-                )
-                .bind(&project_name)
-                .fetch_optional(&self.pool)
-                .await?;
+                let found = self
+                    .store
+                    .list_projects()
+                    .map_err(|e| -> BoxError { e.into() })?
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&project_name));
 
-                if let Some(project) = project {
-                    *active_project_id = project.get("id");
-                    let name: String = project.get("name");
-                    println!("Proiectul '{}' este acum selectat pentru chat.", name);
+                if let Some(project) = found {
+                    *active_project_id = project.id;
+                    println!("Proiectul '{}' este acum selectat pentru chat.", project.name);
                 } else {
                     println!("Proiectul '{}' nu există.", project_name);
                 }
@@ -1374,76 +1272,63 @@ impl RagChat {
                 }
 
                 let project_name = words[2..].join(" ");
-                if command == "reindex" {
-                    let project = sqlx::query(
-                        "SELECT id, project_type, root_path FROM brain.projects WHERE LOWER(name) = LOWER($1)",
-                    )
-                    .bind(&project_name)
-                    .fetch_optional(&self.pool)
-                    .await?;
+                let found = self
+                    .store
+                    .list_projects()
+                    .map_err(|e| -> BoxError { e.into() })?
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&project_name));
 
-                    let Some(project) = project else {
+                if command == "reindex" {
+                    let Some(project) = found else {
                         println!("Proiectul '{}' nu există.", project_name);
                         return Ok(true);
                     };
-                    let project_id: i64 = project.get("id");
-                    let project_type: String = project.get("project_type");
-                    let root_path: Option<String> = project.get("root_path");
-                    let root_path = match root_path {
+                    let root_path = match project.root_path {
                         Some(path) => path,
                         None => {
-                            let rows = sqlx::query(
-                                "SELECT path FROM brain.source_files WHERE project_id = $1",
-                            )
-                            .bind(project_id)
-                            .fetch_all(&self.pool)
-                            .await?;
-                            let paths: Vec<String> =
-                                rows.iter().map(|row| row.get("path")).collect();
-                            let Some(root_path) = infer_root_path(&paths) else {
+                            let files = self
+                                .store
+                                .list_source_files(project.id)
+                                .map_err(|e| -> BoxError { e.into() })?;
+                            let paths: Vec<String> = files.into_iter().map(|f| f.path).collect();
+                            let Some(inferred) = infer_root_path(&paths) else {
                                 println!(
                                     "Proiectul '{}' nu are directorul sursă configurat.",
                                     project_name
                                 );
                                 return Ok(true);
                             };
-                            let root_path = root_path.to_string_lossy().into_owned();
-                            sqlx::query("UPDATE brain.projects SET root_path = $1 WHERE id = $2")
-                                .bind(&root_path)
-                                .bind(project_id)
-                                .execute(&self.pool)
-                                .await?;
-                            root_path
+                            let root_str = inferred.to_string_lossy().into_owned();
+                            self.store
+                                .update_project_root(project.id, &root_str)
+                                .map_err(|e| -> BoxError { e.into() })?;
+                            root_str
                         }
                     };
 
                     println!(
                         "Reindexez proiectul '{}' [{}] din {}...",
-                        project_name, project_type, root_path
+                        project_name, project.project_type, root_path
                     );
-                    let parser = parser_for_project_type(&project_type);
-                    CodeIndexer::new(self.pool.clone())
-                        .reindex_and_store(project_id, &root_path, parser.as_ref())
+                    let parser = parser_for_project_type(&project.project_type);
+                    CodeIndexer::new(self.store.clone())
+                        .reindex_and_store(project.id, &root_path, parser.as_ref())
                         .await?;
                     println!("Reindexarea proiectului '{}' s-a încheiat.", project_name);
-                } else {
-                    let deleted_id = sqlx::query_scalar::<_, i64>(
-                        "DELETE FROM brain.projects WHERE LOWER(name) = LOWER($1) RETURNING id",
-                    )
-                    .bind(&project_name)
-                    .fetch_optional(&self.pool)
-                    .await?;
-                    if let Some(deleted_id) = deleted_id {
-                        println!(
-                            "Proiectul '{}' și datele sale au fost șterse.",
-                            project_name
-                        );
-                        if deleted_id == *active_project_id {
-                            println!("A fost șters și proiectul chatului curent.");
-                        }
-                    } else {
-                        println!("Proiectul '{}' nu există.", project_name);
+                } else if let Some(project) = found {
+                    self.store
+                        .delete_project(project.id)
+                        .map_err(|e| -> BoxError { e.into() })?;
+                    println!(
+                        "Proiectul '{}' și datele sale au fost șterse.",
+                        project_name
+                    );
+                    if project.id == *active_project_id {
+                        println!("A fost șters și proiectul chatului curent.");
                     }
+                } else {
+                    println!("Proiectul '{}' nu există.", project_name);
                 }
 
                 Ok(true)
@@ -1454,7 +1339,6 @@ impl RagChat {
 
     pub async fn start_repl(&self, mut project_id: i64) -> Result<(), BoxError> {
         let mut line_editor = DefaultEditor::new()?;
-        self.ensure_chat_history_table().await?;
         let mut conversation_history = self.load_chat_history(project_id).await?;
         let mut active_project_name = self.get_project_name(project_id).await;
 
@@ -1526,7 +1410,7 @@ impl RagChat {
                 }
             }
 
-            println!("\n[1/2] Caut memorie semantică în Postgres...");
+            println!("\n[1/2] Caut memorie semantică în vEngine...");
             if !conversation_history.is_empty() {
                 println!("   ⏳ Contextualizez întrebarea ({})...", active_provider.label());
             }
@@ -1574,7 +1458,7 @@ impl RagChat {
                 }
             };
 
-            println!("   ⏳ Interoghez Postgres (pgvector)...");
+            println!("   ⏳ Interoghez vEngine (cosine similarity)...");
             let context_list = match self.retrieve_context(project_id, query_vector).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -1583,14 +1467,10 @@ impl RagChat {
                 }
             };
 
-            let root_path: Option<String> =
-                sqlx::query_scalar("SELECT root_path FROM brain.projects WHERE id = $1")
-                    .bind(project_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .ok()
-                    .flatten()
-                    .flatten();
+            let root_path: Option<String> = self
+                .store
+                .get_project(project_id)
+                .and_then(|p| p.root_path);
 
             let mut seen_keys: HashSet<String> = HashSet::new();
             for (path, _) in &full_files {

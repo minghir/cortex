@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::{
@@ -10,15 +11,12 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
 
-use crate::indexer::CodeIndexer;
-use crate::rag_chat::RagChat;
-
-pub use cortex_core::types::{RemoteFilePayload, TokenUsageDto};
+use cortex_core::types::{ChatHistoryEntryDto, ProjectDto, RemoteFilePayload, TokenUsageDto};
+use cortex_core::CortexEngine;
 
 pub struct AppState {
-    pub pool: PgPool,
+    pub engine: CortexEngine,
     pub api_key: Option<String>,
 }
 
@@ -28,14 +26,6 @@ pub struct AppState {
 pub struct HealthResponse {
     pub status: &'static str,
     pub service: &'static str,
-}
-
-#[derive(Serialize)]
-pub struct ProjectDto {
-    pub id: i64,
-    pub name: String,
-    pub project_type: String,
-    pub root_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -50,13 +40,6 @@ pub struct HistoryQuery {
     pub project_id: i64,
     pub limit: Option<i64>,
 }
-
-#[derive(Serialize)]
-pub struct HistoryMessageDto {
-    pub role: String,
-    pub content: String,
-}
-
 
 #[derive(Serialize)]
 pub struct OllamaModelDto {
@@ -74,17 +57,12 @@ pub struct OllamaModelsResponse {
 pub struct ChatRequest {
     pub project_id: i64,
     pub message: String,
-    /// "ollama" sau "google"
     pub llm_provider: Option<String>,
-    /// Modelul Ollama selectat (opțional)
     pub ollama_model: Option<String>,
-    /// Fișierul deschis în tab-ul activ din RED
     pub active_file: Option<RemoteFilePayload>,
-    /// Fișierele @fisier rezolvate local de RED
     #[serde(default)]
     pub mentioned_files: Vec<RemoteFilePayload>,
 }
-
 
 #[derive(Serialize)]
 pub struct ChatResponse {
@@ -122,144 +100,69 @@ pub struct ResolveProjectResponse {
     pub matched_by: Option<String>,
 }
 
-
-fn normalize_path_for_match(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-}
-
-fn row_to_project_dto(row: sqlx::postgres::PgRow) -> ProjectDto {
-    ProjectDto {
-        id: row.get("id"),
-        name: row.get("name"),
-        project_type: row.get("project_type"),
-        root_path: row.try_get("root_path").ok().flatten(),
-    }
-}
-
 async fn resolve_project(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ResolveProjectRequest>,
 ) -> Result<Json<ResolveProjectResponse>, (StatusCode, String)> {
-    // 1. Potrivire directă după project_id (ex. din .cortex.toml)
-    if let Some(pid) = req.project_id {
-        if let Some(row) = sqlx::query(
-            "SELECT id, name, project_type, root_path FROM brain.projects WHERE id = $1",
+    let fallback_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            req.root_path.as_deref().and_then(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        });
+
+    let ptype = req
+        .project_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some("cpp_code"));
+
+    let existing_before = state.engine.list_projects().await.map_err(internal_err)?;
+
+    let project = state
+        .engine
+        .resolve_or_create_project(
+            req.project_id,
+            fallback_name.as_deref(),
+            req.root_path.as_deref().map(Path::new),
+            req.git_remote.as_deref(),
+            ptype,
+            req.create_if_missing,
         )
-        .bind(pid)
-        .fetch_optional(&state.pool)
         .await
-        .map_err(internal_err)?
-        {
-            return Ok(Json(ResolveProjectResponse {
-                project: Some(row_to_project_dto(row)),
-                matched_by: Some("project_id".to_string()),
-            }));
+        .map_err(internal_err)?;
+
+    let matched_by = project.as_ref().map(|p| {
+        if req.project_id == Some(p.id) {
+            "project_id".to_string()
+        } else if !existing_before.iter().any(|old| old.id == p.id) {
+            "created".to_string()
+        } else if req.root_path.is_some() {
+            "root_path".to_string()
+        } else {
+            "name".to_string()
         }
-    }
-
-    // 2. Potrivire după root_path normalizat (dacă există în DB)
-    if let Some(ref root) = req.root_path {
-        let norm_root = normalize_path_for_match(root);
-        if !norm_root.is_empty() {
-            let rows = sqlx::query(
-                "SELECT id, name, project_type, root_path FROM brain.projects WHERE root_path IS NOT NULL",
-            )
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal_err)?;
-
-            if let Some(row) = rows.into_iter().find(|r| {
-                r.try_get::<Option<String>, _>("root_path")
-                    .ok()
-                    .flatten()
-                    .map(|p| normalize_path_for_match(&p) == norm_root)
-                    .unwrap_or(false)
-            }) {
-                return Ok(Json(ResolveProjectResponse {
-                    project: Some(row_to_project_dto(row)),
-                    matched_by: Some("root_path".to_string()),
-                }));
-            }
-        }
-    }
-
-    // 3. Potrivire după nume proiect (case-insensitive)
-    if let Some(ref name) = req.name {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            if let Some(row) = sqlx::query(
-                "SELECT id, name, project_type, root_path FROM brain.projects WHERE LOWER(name) = LOWER($1) ORDER BY id ASC LIMIT 1",
-            )
-            .bind(trimmed)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_err)?
-            {
-                return Ok(Json(ResolveProjectResponse {
-                    project: Some(row_to_project_dto(row)),
-                    matched_by: Some("name".to_string()),
-                }));
-            }
-        }
-    }
-
-    // 4. Opțional: creează proiectul dacă nu există și s-a cerut explicit
-    if req.create_if_missing {
-        let fallback_name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                req.root_path.as_deref().and_then(|p| {
-                    std::path::Path::new(p)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-            });
-
-        if let Some(proj_name) = fallback_name {
-            let ptype = req
-                .project_type
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("cpp_code");
-
-            let created = sqlx::query(
-                r#"
-                INSERT INTO brain.projects (name, project_type, root_path)
-                VALUES ($1, $2, $3)
-                RETURNING id, name, project_type, root_path
-                "#,
-            )
-            .bind(proj_name)
-            .bind(ptype)
-            .bind(&req.root_path)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(internal_err)?;
-
-            return Ok(Json(ResolveProjectResponse {
-                project: Some(row_to_project_dto(created)),
-                matched_by: Some("created".to_string()),
-            }));
-        }
-    }
+    });
 
     Ok(Json(ResolveProjectResponse {
-        project: None,
-        matched_by: None,
+        project,
+        matched_by,
     }))
 }
 
 // --- Pornire Server ---
-pub async fn start_server(pool: PgPool) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub async fn start_server(engine: CortexEngine) -> Result<(), Box<dyn Error + Send + Sync>> {
     let bind_addr = std::env::var("CORTEX_BIND").unwrap_or_else(|_| "0.0.0.0:7878".to_string());
     let api_key = std::env::var("CORTEX_API_KEY")
         .ok()
@@ -272,7 +175,7 @@ pub async fn start_server(pool: PgPool) -> Result<(), Box<dyn Error + Send + Syn
         );
     }
 
-    let state = Arc::new(AppState { pool, api_key });
+    let state = Arc::new(AppState { engine, api_key });
 
     let protected_routes = Router::new()
         .route("/api/projects", get(list_projects).post(ensure_project))
@@ -400,23 +303,7 @@ async fn list_ollama_models() -> Result<Json<OllamaModelsResponse>, (StatusCode,
 async fn list_projects(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<ProjectDto>>, (StatusCode, String)> {
-    let rows = sqlx::query(
-        "SELECT id, name, project_type, root_path FROM brain.projects ORDER BY id DESC",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_err)?;
-
-    let projects = rows
-        .into_iter()
-        .map(|row| ProjectDto {
-            id: row.get("id"),
-            name: row.get("name"),
-            project_type: row.get("project_type"),
-            root_path: row.get("root_path"),
-        })
-        .collect();
-
+    let projects = state.engine.list_projects().await.map_err(internal_err)?;
     Ok(Json(projects))
 }
 
@@ -424,78 +311,34 @@ async fn ensure_project(
     State(state): State<Arc<AppState>>,
     Json(req): Json<EnsureProjectRequest>,
 ) -> Result<Json<ProjectDto>, (StatusCode, String)> {
-    let existing = sqlx::query(
-        "SELECT id, name, project_type, root_path FROM brain.projects WHERE LOWER(name) = LOWER($1)",
-    )
-    .bind(&req.name)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(internal_err)?;
+    let ptype = req.project_type.as_deref().unwrap_or("cpp_code");
+    let project = state
+        .engine
+        .resolve_or_create_project(
+            None,
+            Some(&req.name),
+            req.root_path.as_deref().map(Path::new),
+            None,
+            Some(ptype),
+            true,
+        )
+        .await
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Nume proiect invalid".to_string()))?;
 
-    if let Some(row) = existing {
-        return Ok(Json(ProjectDto {
-            id: row.get("id"),
-            name: row.get("name"),
-            project_type: row.get("project_type"),
-            root_path: row.get("root_path"),
-        }));
-    }
-
-    let project_type = req.project_type.unwrap_or_else(|| "cpp_code".to_string());
-    let new_row = sqlx::query(
-        r#"
-        INSERT INTO brain.projects (name, project_type, root_path)
-        VALUES ($1, $2, $3)
-        RETURNING id, name, project_type, root_path
-        "#,
-    )
-    .bind(&req.name)
-    .bind(&project_type)
-    .bind(&req.root_path)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(internal_err)?;
-
-    Ok(Json(ProjectDto {
-        id: new_row.get("id"),
-        name: new_row.get("name"),
-        project_type: new_row.get("project_type"),
-        root_path: new_row.get("root_path"),
-    }))
+    Ok(Json(project))
 }
 
 async fn get_history(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HistoryQuery>,
-) -> Result<Json<Vec<HistoryMessageDto>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ChatHistoryEntryDto>>, (StatusCode, String)> {
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-
-    let rows = sqlx::query(
-        r#"
-        SELECT role, content
-        FROM (
-            SELECT id, role, content
-            FROM brain.chat_history
-            WHERE project_id = $1
-            ORDER BY id DESC
-            LIMIT $2
-        ) sub
-        ORDER BY id ASC
-        "#,
-    )
-    .bind(query.project_id)
-    .bind(limit)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_err)?;
-
-    let history = rows
-        .into_iter()
-        .map(|row| HistoryMessageDto {
-            role: row.get("role"),
-            content: row.get("content"),
-        })
-        .collect();
+    let history = state
+        .engine
+        .load_history(query.project_id, limit)
+        .await
+        .map_err(internal_err)?;
 
     Ok(Json(history))
 }
@@ -504,9 +347,9 @@ async fn clear_history(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    sqlx::query("DELETE FROM brain.chat_history WHERE project_id = $1")
-        .bind(query.project_id)
-        .execute(&state.pool)
+    state
+        .engine
+        .clear_history(query.project_id)
         .await
         .map_err(internal_err)?;
 
@@ -529,27 +372,9 @@ async fn handle_chat(
         .filter(|m| !m.is_empty())
         .map(str::to_string);
 
-    if provider == "ollama" {
-        let model_label = selected_ollama_model
-            .clone()
-            .or_else(|| std::env::var("OLLAMA_MODEL").ok())
-            .unwrap_or_else(|| "default (din config)".to_string());
-
-        eprintln!(
-            "🦙 [SERVER] /api/chat | proiect=#{} | provider=ollama | model={}",
-            req.project_id, model_label
-        );
-    } else {
-        eprintln!(
-            "✨ [SERVER] /api/chat | proiect=#{} | provider={}",
-            req.project_id, provider
-        );
-    }
-
-    let chat = RagChat::new(state.pool.clone());
-
-    let reply = chat
-        .ask_from_api(
+    let reply = state
+        .engine
+        .ask(
             req.project_id,
             &req.message,
             &provider,
@@ -571,18 +396,9 @@ async fn handle_index(
     State(state): State<Arc<AppState>>,
     Json(req): Json<IndexFilesRequest>,
 ) -> Result<Json<IndexFilesResponse>, (StatusCode, String)> {
-    let row = sqlx::query("SELECT project_type FROM brain.projects WHERE id = $1")
-        .bind(req.project_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(internal_err)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Proiect inexistent".to_string()))?;
-
-    let project_type: String = row.get("project_type");
-    let indexer = CodeIndexer::new(state.pool.clone());
-
-    let stats = indexer
-        .index_remote_files(req.project_id, &req.files, &project_type)
+    let stats = state
+        .engine
+        .index_files(req.project_id, &req.files)
         .await
         .map_err(internal_err)?;
 
@@ -670,7 +486,7 @@ const TEST_UI_HTML: &str = r#"<!DOCTYPE html>
     <div class="card">
       <div class="row">
         <label>
-          Proiect activ (PostgreSQL)
+          Proiect activ (vEngine)
           <select id="projectSelect"></select>
         </label>
         <label>
@@ -838,7 +654,7 @@ const TEST_UI_HTML: &str = r#"<!DOCTYPE html>
       if (!message) { out.textContent = 'Introdu o întrebare.'; return; }
 
       btn.disabled = true;
-      out.textContent = 'Se caută în pgvector și se generează răspunsul...';
+      out.textContent = 'Se caută în vEngine și se generează răspunsul...';
       meta.textContent = '';
 
       const payload = {
