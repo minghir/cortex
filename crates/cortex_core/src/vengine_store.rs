@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[repr(C)]
 pub struct vEngineHandle {
@@ -31,6 +31,26 @@ pub struct VChatMessage {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SqlQueryResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArchitectureDecision {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub reason: String,
+    pub decision: String,
+}
+
 struct VEngineBindings {
     _lib: Library,
     create: unsafe extern "C" fn() -> *mut vEngineHandle,
@@ -40,6 +60,7 @@ struct VEngineBindings {
     load_state: unsafe extern "C" fn(*mut vEngineHandle, *const c_char) -> i32,
     add_project: unsafe extern "C" fn(*mut vEngineHandle, *const c_char, *const c_char, *const c_char, *const c_char) -> i64,
     update_project_root: unsafe extern "C" fn(*mut vEngineHandle, i64, *const c_char) -> i32,
+    update_project_system_prompt: Option<unsafe extern "C" fn(*mut vEngineHandle, i64, *const c_char) -> i32>,
     delete_project: unsafe extern "C" fn(*mut vEngineHandle, i64) -> i32,
     list_projects: unsafe extern "C" fn(*mut vEngineHandle) -> *mut c_char,
     clear_project_index: unsafe extern "C" fn(*mut vEngineHandle, i64) -> i32,
@@ -52,13 +73,27 @@ struct VEngineBindings {
     append_chat: unsafe extern "C" fn(*mut vEngineHandle, i64, *const c_char, *const c_char, usize) -> i32,
     load_chat_history: unsafe extern "C" fn(*mut vEngineHandle, i64, usize) -> *mut c_char,
     clear_chat_history: unsafe extern "C" fn(*mut vEngineHandle, i64) -> i32,
+    exec_sql: Option<unsafe extern "C" fn(*mut vEngineHandle, *const c_char) -> *mut c_char>,
     free_string: unsafe extern "C" fn(*mut c_char),
+    add_architecture_decision: Option<
+        unsafe extern "C" fn(
+            *mut vEngineHandle,
+            i64,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> i64,
+    >,
+    list_architecture_decisions: Option<
+        unsafe extern "C" fn(*mut vEngineHandle, i64) -> *mut c_char,
+    >,
 }
 
 struct VEngineInner {
     api: VEngineBindings,
     handle: *mut vEngineHandle,
     db_path: PathBuf,
+    mutex: Mutex<()>,
 }
 
 unsafe impl Send for VEngineInner {}
@@ -75,13 +110,20 @@ impl Drop for VEngineInner {
 }
 
 impl VEngineInner {
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.mutex.lock().expect("vEngine handle mutex poisoned")
+    }
+
     fn persist_locked(&self) -> Result<(), String> {
         if let Some(parent) = self.db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let c_path = CString::new(self.db_path.to_string_lossy().as_ref())
             .map_err(|e| e.to_string())?;
-        let ok = unsafe { (self.api.save_state)(self.handle, c_path.as_ptr()) };
+        let ok = unsafe {
+            let _guard = self.lock();
+            (self.api.save_state)(self.handle, c_path.as_ptr())
+        };
         if ok == 1 {
             Ok(())
         } else {
@@ -127,6 +169,10 @@ impl VEngineStore {
                 load_state: load_sym!(b"vengine_load_state\0", unsafe extern "C" fn(*mut vEngineHandle, *const c_char) -> i32),
                 add_project: load_sym!(b"vengine_add_project\0", unsafe extern "C" fn(*mut vEngineHandle, *const c_char, *const c_char, *const c_char, *const c_char) -> i64),
                 update_project_root: load_sym!(b"vengine_update_project_root\0", unsafe extern "C" fn(*mut vEngineHandle, i64, *const c_char) -> i32),
+                update_project_system_prompt: lib
+                    .get::<unsafe extern "C" fn(*mut vEngineHandle, i64, *const c_char) -> i32>(b"vengine_update_project_system_prompt\0")
+                    .ok()
+                    .map(|sym| *sym),
                 delete_project: load_sym!(b"vengine_delete_project\0", unsafe extern "C" fn(*mut vEngineHandle, i64) -> i32),
                 list_projects: load_sym!(b"vengine_list_projects\0", unsafe extern "C" fn(*mut vEngineHandle) -> *mut c_char),
                 clear_project_index: load_sym!(b"vengine_clear_project_index\0", unsafe extern "C" fn(*mut vEngineHandle, i64) -> i32),
@@ -139,7 +185,27 @@ impl VEngineStore {
                 append_chat: load_sym!(b"vengine_append_chat\0", unsafe extern "C" fn(*mut vEngineHandle, i64, *const c_char, *const c_char, usize) -> i32),
                 load_chat_history: load_sym!(b"vengine_load_chat_history\0", unsafe extern "C" fn(*mut vEngineHandle, i64, usize) -> *mut c_char),
                 clear_chat_history: load_sym!(b"vengine_clear_chat_history\0", unsafe extern "C" fn(*mut vEngineHandle, i64) -> i32),
+                exec_sql: lib
+                    .get::<unsafe extern "C" fn(*mut vEngineHandle, *const c_char) -> *mut c_char>(b"vengine_exec_sql\0")
+                    .ok()
+                    .map(|sym| *sym),
                 free_string: load_sym!(b"vengine_free_string\0", unsafe extern "C" fn(*mut c_char)),
+                add_architecture_decision: lib
+                    .get::<unsafe extern "C" fn(
+                        *mut vEngineHandle,
+                        i64,
+                        *const c_char,
+                        *const c_char,
+                        *const c_char,
+                    ) -> i64>(b"vengine_add_architecture_decision\0")
+                    .ok()
+                    .map(|sym| *sym),
+                list_architecture_decisions: lib
+                    .get::<unsafe extern "C" fn(*mut vEngineHandle, i64) -> *mut c_char>(
+                        b"vengine_list_architecture_decisions\0",
+                    )
+                    .ok()
+                    .map(|sym| *sym),
                 _lib: lib,
             };
 
@@ -162,6 +228,7 @@ impl VEngineStore {
                     api,
                     handle,
                     db_path,
+                    mutex: Mutex::new(()),
                 }),
             };
 
@@ -177,8 +244,117 @@ impl VEngineStore {
         self.inner.persist_locked()
     }
 
+    /// Caută mesaje anterioare din istoricul proiectului care conțin `query`.
+    /// Dacă `query` este gol/"*" sau nu găsește nimic, întoarce ultimele `limit` mesaje.
+    pub fn search_chat_history(
+        &self,
+        project_id: i64,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<VChatMessage>, String> {
+        let all_msgs = self.load_chat_history(project_id, 200)?;
+
+        let q = query.trim().to_lowercase();
+        let mut results: Vec<VChatMessage> = if q.is_empty() || q == "*" {
+            all_msgs
+        } else {
+            let filtered: Vec<VChatMessage> = all_msgs
+                .iter()
+                .filter(|m| m.content.to_lowercase().contains(&q))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                all_msgs
+            } else {
+                filtered
+            }
+        };
+
+        if results.len() > limit {
+            let start = results.len() - limit;
+            results.drain(0..start);
+        }
+
+        Ok(results)
+    }
+
+
+
+
+    pub fn exec_sql(&self, sql: &str) -> Result<SqlQueryResult, String> {
+        let exec_fn = self.inner.api.exec_sql
+            .ok_or_else(|| "DLL-ul nu exportă vengine_exec_sql".to_string())?;
+        let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
+        let raw = unsafe {
+            let _guard = self.inner.lock();
+            let ptr = exec_fn(self.inner.handle, c_sql.as_ptr());
+            if ptr.is_null() {
+                return Err("vengine_exec_sql a întors null".to_string());
+            }
+
+            self.inner.take_owned_string(ptr)
+        };
+        serde_json::from_str(&raw).map_err(|e| format!("JSON SQL invalid: {e} ({raw})"))
+    }
+
+    pub fn add_architecture_decision(
+        &self,
+        project_id: i64,
+        title: &str,
+        reason: &str,
+        decision: &str,
+    ) -> Result<i64, String> {
+        let add_fn = self
+            .inner
+            .api
+            .add_architecture_decision
+            .ok_or_else(|| {
+                "DLL-ul nu exportă vengine_add_architecture_decision".to_string()
+            })?;
+
+        let c_title = CString::new(title).map_err(|e| e.to_string())?;
+        let c_reason = CString::new(reason).map_err(|e| e.to_string())?;
+        let c_decision = CString::new(decision).map_err(|e| e.to_string())?;
+
+        let id = unsafe {
+            let _guard = self.inner.lock();
+            add_fn(
+                self.inner.handle,
+                project_id,
+                c_title.as_ptr(),
+                c_reason.as_ptr(),
+                c_decision.as_ptr(),
+            )
+        };
+
+        if id < 0 {
+            return Err("Eroare la adăugarea deciziei de arhitectură".into());
+        }
+        self.save()?;
+        Ok(id)
+    }
+
+    pub fn list_architecture_decisions(
+        &self,
+        project_id: i64,
+    ) -> Result<Vec<ArchitectureDecision>, String> {
+        let Some(list_fn) = self.inner.api.list_architecture_decisions else {
+            return Ok(Vec::new());
+        };
+
+        let raw = unsafe {
+            let _guard = self.inner.lock();
+            let ptr = list_fn(self.inner.handle, project_id);
+            self.inner.take_owned_string(ptr)
+        };
+
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("JSON architecture_decisions: {e}"))
+    }
+
     pub fn list_projects(&self) -> Result<Vec<ProjectDto>, String> {
         let raw = unsafe {
+            let _guard = self.inner.lock();
             let ptr = (self.inner.api.list_projects)(self.inner.handle);
             self.inner.take_owned_string(ptr)
         };
@@ -207,6 +383,7 @@ impl VEngineStore {
         let c_git = CString::new(git_remote.unwrap_or("")).map_err(|e| e.to_string())?;
 
         let id = unsafe {
+            let _guard = self.inner.lock();
             (self.inner.api.add_project)(
                 self.inner.handle,
                 c_name.as_ptr(),
@@ -225,12 +402,36 @@ impl VEngineStore {
             project_type: project_type.to_string(),
             root_path: root_path.filter(|s| !s.is_empty()).map(str::to_string),
             git_remote: git_remote.filter(|s| !s.is_empty()).map(str::to_string),
+            system_prompt: None,
         })
     }
 
-    pub fn update_project_root(&self, project_id: i64, root_path: &str) -> Result<ProjectDto, String> {
-        let c_root = CString::new(root_path).map_err(|e| e.to_string())?;
+    pub fn update_project_system_prompt(
+        &self,
+        project_id: i64,
+        system_prompt: Option<&str>,
+    ) -> Result<(), String> {
+        let update = self.inner.api.update_project_system_prompt
+            .ok_or_else(|| "DLL-ul nu exportă vengine_update_project_system_prompt".to_string())?;
+        let prompt = CString::new(system_prompt.unwrap_or("")).map_err(|e| e.to_string())?;
         let ok = unsafe {
+            let _guard = self.inner.lock();
+            update(self.inner.handle, project_id, prompt.as_ptr())
+        };
+        if ok != 1 {
+            return Err(format!("Nu s-a putut actualiza system_prompt pentru proiectul {project_id}"));
+        }
+        self.save()
+    }
+
+    pub fn update_project_root(
+        &self,
+        project_id: i64,
+        root_path: Option<&str>,
+    ) -> Result<ProjectDto, String> {
+        let c_root = CString::new(root_path.unwrap_or("")).map_err(|e| e.to_string())?;
+        let ok = unsafe {
+            let _guard = self.inner.lock();
             (self.inner.api.update_project_root)(self.inner.handle, project_id, c_root.as_ptr())
         };
         if ok != 1 {
@@ -242,7 +443,10 @@ impl VEngineStore {
     }
 
     pub fn delete_project(&self, project_id: i64) -> Result<bool, String> {
-        let ok = unsafe { (self.inner.api.delete_project)(self.inner.handle, project_id) };
+        let ok = unsafe {
+            let _guard = self.inner.lock();
+            (self.inner.api.delete_project)(self.inner.handle, project_id)
+        };
         if ok == 1 {
             self.save()?;
             Ok(true)
@@ -252,7 +456,10 @@ impl VEngineStore {
     }
 
     pub fn clear_project_index(&self, project_id: i64) -> Result<(), String> {
-        unsafe { (self.inner.api.clear_project_index)(self.inner.handle, project_id) };
+        unsafe {
+            let _guard = self.inner.lock();
+            (self.inner.api.clear_project_index)(self.inner.handle, project_id)
+        };
         Ok(())
     }
 
@@ -267,6 +474,7 @@ impl VEngineStore {
         let c_ext = CString::new(extension).map_err(|e| e.to_string())?;
         let c_hash = CString::new(content_hash.unwrap_or("")).map_err(|e| e.to_string())?;
         let ok = unsafe {
+            let _guard = self.inner.lock();
             (self.inner.api.upsert_source_file)(
                 self.inner.handle,
                 project_id,
@@ -284,12 +492,16 @@ impl VEngineStore {
 
     pub fn delete_source_file(&self, project_id: i64, path: &str) -> Result<(), String> {
         let c_path = CString::new(path).map_err(|e| e.to_string())?;
-        unsafe { (self.inner.api.delete_source_file)(self.inner.handle, project_id, c_path.as_ptr()) };
+        unsafe {
+            let _guard = self.inner.lock();
+            (self.inner.api.delete_source_file)(self.inner.handle, project_id, c_path.as_ptr())
+        };
         Ok(())
     }
 
     pub fn list_source_files(&self, project_id: i64) -> Result<Vec<VSourceFile>, String> {
         let raw = unsafe {
+            let _guard = self.inner.lock();
             let ptr = (self.inner.api.list_source_files)(self.inner.handle, project_id);
             self.inner.take_owned_string(ptr)
         };
@@ -299,6 +511,7 @@ impl VEngineStore {
     pub fn delete_file_memories(&self, project_id: i64, file_path: &str) -> Result<(), String> {
         let c_path = CString::new(file_path).map_err(|e| e.to_string())?;
         unsafe {
+            let _guard = self.inner.lock();
             (self.inner.api.delete_file_memories)(self.inner.handle, project_id, c_path.as_ptr())
         };
         Ok(())
@@ -319,6 +532,7 @@ impl VEngineStore {
         let c_meta = CString::new(meta_json.unwrap_or("")).map_err(|e| e.to_string())?;
 
         let ok = unsafe {
+            let _guard = self.inner.lock();
             (self.inner.api.insert_memory)(
                 self.inner.handle,
                 project_id,
@@ -345,6 +559,7 @@ impl VEngineStore {
         min_similarity: f64,
     ) -> Result<Vec<VMemoryHit>, String> {
         let raw = unsafe {
+            let _guard = self.inner.lock();
             let ptr = (self.inner.api.search_memories)(
                 self.inner.handle,
                 project_id,
@@ -362,6 +577,7 @@ impl VEngineStore {
         let c_role = CString::new(role).map_err(|e| e.to_string())?;
         let c_content = CString::new(content).map_err(|e| e.to_string())?;
         let ok = unsafe {
+            let _guard = self.inner.lock();
             (self.inner.api.append_chat)(
                 self.inner.handle,
                 project_id,
@@ -379,6 +595,7 @@ impl VEngineStore {
 
     pub fn load_chat_history(&self, project_id: i64, limit: usize) -> Result<Vec<VChatMessage>, String> {
         let raw = unsafe {
+            let _guard = self.inner.lock();
             let ptr = (self.inner.api.load_chat_history)(self.inner.handle, project_id, limit);
             self.inner.take_owned_string(ptr)
         };
@@ -386,7 +603,244 @@ impl VEngineStore {
     }
 
     pub fn clear_chat_history(&self, project_id: i64) -> Result<(), String> {
-        unsafe { (self.inner.api.clear_chat_history)(self.inner.handle, project_id) };
+        unsafe {
+            let _guard = self.inner.lock();
+            (self.inner.api.clear_chat_history)(self.inner.handle, project_id)
+        };
         self.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FREED: AtomicUsize = AtomicUsize::new(0);
+    static PROMPT_UPDATE: Mutex<Option<(i64, String)>> = Mutex::new(None);
+    static SAVES: AtomicUsize = AtomicUsize::new(0);
+    static ROOT_UPDATE: Mutex<Option<(i64, String)>> = Mutex::new(None);
+    static ROOT_SAVES: AtomicUsize = AtomicUsize::new(0);
+    static DELETE_SAVES: AtomicUsize = AtomicUsize::new(0);
+
+    macro_rules! unused_ffi {
+        ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+            unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+                unreachable!(concat!(stringify!($name), " should not be called"))
+            }
+        };
+    }
+
+    unused_ffi!(create() -> *mut vEngineHandle);
+    unused_ffi!(destroy(_handle: *mut vEngineHandle) -> ());
+    unused_ffi!(init(_handle: *mut vEngineHandle) -> i32);
+    unused_ffi!(path(_handle: *mut vEngineHandle, _path: *const c_char) -> i32);
+    unused_ffi!(add_project(_handle: *mut vEngineHandle, _name: *const c_char, _kind: *const c_char, _root: *const c_char, _remote: *const c_char) -> i64);
+    unused_ffi!(id_path(_handle: *mut vEngineHandle, _id: i64, _path: *const c_char) -> i32);
+    unused_ffi!(id(_handle: *mut vEngineHandle, _id: i64) -> i32);
+    unused_ffi!(list(_handle: *mut vEngineHandle) -> *mut c_char);
+    unused_ffi!(upsert(_handle: *mut vEngineHandle, _id: i64, _path: *const c_char, _ext: *const c_char, _hash: *const c_char) -> i32);
+    unused_ffi!(list_id(_handle: *mut vEngineHandle, _id: i64) -> *mut c_char);
+    unused_ffi!(insert(_handle: *mut vEngineHandle, _id: i64, _path: *const c_char, _content: *const c_char, _kind: *const c_char, _embedding: *const f32, _len: usize, _meta: *const c_char) -> i32);
+    unused_ffi!(search(_handle: *mut vEngineHandle, _id: i64, _embedding: *const f32, _len: usize, _top: usize, _similarity: f64) -> *mut c_char);
+    unused_ffi!(append(_handle: *mut vEngineHandle, _id: i64, _role: *const c_char, _content: *const c_char, _max: usize) -> i32);
+    unused_ffi!(history(_handle: *mut vEngineHandle, _id: i64, _limit: usize) -> *mut c_char);
+
+    unsafe extern "C" fn exec(_handle: *mut vEngineHandle, sql: *const c_char) -> *mut c_char {
+        let result = match CStr::from_ptr(sql).to_str().unwrap() {
+            "select" => r#"{"ok":true,"columns":["name"],"rows":[["value"]],"message":"done"}"#,
+            "defaults" => r#"{"ok":false}"#,
+            "invalid" => r#"{"ok":"not a boolean"}"#,
+            "null" => return std::ptr::null_mut(),
+            _ => unreachable!(),
+        };
+        CString::new(result).unwrap().into_raw()
+    }
+
+    unsafe extern "C" fn free(ptr: *mut c_char) {
+        drop(CString::from_raw(ptr));
+        FREED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn free_untracked(ptr: *mut c_char) {
+        drop(CString::from_raw(ptr));
+    }
+
+    unsafe extern "C" fn update_prompt(_handle: *mut vEngineHandle, id: i64, prompt: *const c_char) -> i32 {
+        *PROMPT_UPDATE.lock().unwrap() = Some((id, CStr::from_ptr(prompt).to_str().unwrap().to_string()));
+        i32::from(id == 42)
+    }
+
+    unsafe extern "C" fn save(_handle: *mut vEngineHandle, _path: *const c_char) -> i32 {
+        SAVES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    unsafe extern "C" fn update_root(_handle: *mut vEngineHandle, id: i64, root: *const c_char) -> i32 {
+        *ROOT_UPDATE.lock().unwrap() =
+            Some((id, CStr::from_ptr(root).to_str().unwrap().to_string()));
+        i32::from(id == 42)
+    }
+
+    unsafe extern "C" fn save_root(_handle: *mut vEngineHandle, _path: *const c_char) -> i32 {
+        ROOT_SAVES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    unsafe extern "C" fn list_updated_project(_handle: *mut vEngineHandle) -> *mut c_char {
+        CString::new(
+            r#"[{"id":42,"name":"chat","project_type":"chat","root_path":null,"git_remote":null,"system_prompt":null}]"#,
+        )
+        .unwrap()
+        .into_raw()
+    }
+
+    unsafe extern "C" fn delete_existing_project(_handle: *mut vEngineHandle, id: i64) -> i32 {
+        i32::from(id == 42)
+    }
+
+    unsafe extern "C" fn save_delete(_handle: *mut vEngineHandle, _path: *const c_char) -> i32 {
+        DELETE_SAVES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    fn store(exec_sql: Option<unsafe extern "C" fn(*mut vEngineHandle, *const c_char) -> *mut c_char>) -> VEngineStore {
+        #[cfg(windows)]
+        let lib = libloading::os::windows::Library::this().unwrap().into();
+        #[cfg(unix)]
+        let lib = libloading::os::unix::Library::this().into();
+
+        VEngineStore {
+            inner: Arc::new(VEngineInner {
+                api: VEngineBindings {
+                    _lib: lib,
+                    create,
+                    destroy,
+                    init_cortex: init,
+                    save_state: path,
+                    load_state: path,
+                    add_project,
+                    update_project_root: id_path,
+                    update_project_system_prompt: None,
+                    delete_project: id,
+                    list_projects: list,
+                    clear_project_index: id,
+                    upsert_source_file: upsert,
+                    delete_source_file: id_path,
+                    list_source_files: list_id,
+                    delete_file_memories: id_path,
+                    insert_memory: insert,
+                    search_memories: search,
+                    append_chat: append,
+                    load_chat_history: history,
+                    clear_chat_history: id,
+                    exec_sql,
+                    free_string: free,
+                    add_architecture_decision: None,
+                    list_architecture_decisions: None,
+                },
+                handle: std::ptr::null_mut(),
+                db_path: PathBuf::new(),
+                mutex: Mutex::new(()),
+            }),
+        }
+    }
+
+    #[test]
+    fn exec_sql_handles_results_and_errors() {
+        let missing = store(None);
+        assert!(missing.exec_sql("select").unwrap_err().contains("vengine_exec_sql"));
+
+        let store = store(Some(exec));
+        let result = store.exec_sql("select").unwrap();
+        assert!(result.ok);
+        assert_eq!(result.columns, ["name"]);
+        assert_eq!(result.rows, [vec!["value".to_string()]]);
+        assert_eq!(result.message, "done");
+
+        let result = store.exec_sql("defaults").unwrap();
+        assert!(!result.ok);
+        assert!(result.columns.is_empty() && result.rows.is_empty() && result.message.is_empty());
+        assert!(store.exec_sql("invalid").unwrap_err().contains(r#"{"ok":"not a boolean"}"#));
+        assert!(store.exec_sql("null").unwrap_err().contains("null"));
+        assert!(store.exec_sql("bad\0sql").is_err());
+        assert_eq!(FREED.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn project_persona_update_validates_and_persists() {
+        let mut store = store(None);
+        assert!(store.update_project_system_prompt(42, Some("persona"))
+            .unwrap_err().contains("vengine_update_project_system_prompt"));
+        let inner = Arc::get_mut(&mut store.inner).unwrap();
+        inner.api.update_project_system_prompt = Some(update_prompt);
+        inner.api.save_state = save;
+
+        store.update_project_system_prompt(42, Some("rol\nromână")).unwrap();
+        assert_eq!(*PROMPT_UPDATE.lock().unwrap(), Some((42, "rol\nromână".to_string())));
+        assert_eq!(SAVES.load(Ordering::SeqCst), 1);
+        store.update_project_system_prompt(42, None).unwrap();
+        assert_eq!(*PROMPT_UPDATE.lock().unwrap(), Some((42, String::new())));
+        assert_eq!(SAVES.load(Ordering::SeqCst), 2);
+        assert!(store.update_project_system_prompt(7, Some("rol")).is_err());
+        assert!(store.update_project_system_prompt(42, Some("bad\0value")).is_err());
+        assert_eq!(SAVES.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    #[ignore = "requires VENGINE_TEST_DLL and a new VENGINE_TEST_DB path"]
+    fn real_dll_persists_project_persona() {
+        let dll = std::env::var_os("VENGINE_TEST_DLL").expect("VENGINE_TEST_DLL");
+        let db = PathBuf::from(std::env::var_os("VENGINE_TEST_DB").expect("VENGINE_TEST_DB"));
+        assert!(!db.exists(), "test database must not already exist");
+
+        let store = VEngineStore::open(&dll, &db).unwrap();
+        let project = store.add_project("test", "chat", None, None).unwrap();
+        store.update_project_system_prompt(project.id, Some("Rol\nromână")).unwrap();
+        drop(store);
+
+        let store = VEngineStore::open(&dll, &db).unwrap();
+        assert_eq!(store.get_project(project.id).unwrap().system_prompt.as_deref(), Some("Rol\nromână"));
+        store.update_project_system_prompt(project.id, None).unwrap();
+        drop(store);
+
+        let store = VEngineStore::open(&dll, &db).unwrap();
+        assert_eq!(store.get_project(project.id).unwrap().system_prompt, None);
+        drop(store);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn root_update_and_delete_persist_state() {
+        let mut root_store = store(None);
+        let inner = Arc::get_mut(&mut root_store.inner).unwrap();
+        inner.api.update_project_root = update_root;
+        inner.api.list_projects = list_updated_project;
+        inner.api.save_state = save_root;
+        inner.api.free_string = free_untracked;
+
+        let updated = root_store.update_project_root(42, None).unwrap();
+        assert_eq!(*ROOT_UPDATE.lock().unwrap(), Some((42, String::new())));
+        assert_eq!(ROOT_SAVES.load(Ordering::SeqCst), 1);
+        assert_eq!(updated.root_path, None);
+
+        let mut delete_store = store(None);
+        let inner = Arc::get_mut(&mut delete_store.inner).unwrap();
+        inner.api.delete_project = delete_existing_project;
+        inner.api.save_state = save_delete;
+
+        assert!(!delete_store.delete_project(7).unwrap());
+        assert!(delete_store.delete_project(42).unwrap());
+        assert_eq!(DELETE_SAVES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn project_deserialization_reads_optional_persona() {
+        let raw = r#"{"id":1,"name":"chat","project_type":"chat","root_path":null,"git_remote":null}"#;
+        let project: ProjectDto = serde_json::from_str(raw).unwrap();
+        assert_eq!(project.system_prompt, None);
+        let raw = r#"{"id":1,"name":"chat","project_type":"chat","root_path":null,"git_remote":null,"system_prompt":"rol"}"#;
+        let project: ProjectDto = serde_json::from_str(raw).unwrap();
+        assert_eq!(project.system_prompt.as_deref(), Some("rol"));
     }
 }

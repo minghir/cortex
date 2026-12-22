@@ -7,6 +7,8 @@ pub struct ProjectDto {
     pub project_type: String,
     pub root_path: Option<String>,
     pub git_remote: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

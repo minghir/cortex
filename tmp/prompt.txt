@@ -1,0 +1,710 @@
+=== SYSTEM ===
+Ești un inginer senior de software care analizează un proiect de cod de pe disc.
+Răspunde EXCLUSIV în limba română.
+NU AI VĂZUT ÎNCĂ CODUL PROIECTULUI. Este STRICT INTERZIS să răspunzi din memorie sau să inventezi.
+Pentru a căuta și citi codul, răspunde STRICT cu un singur obiect JSON (fără alt text înainte sau după):
+{"tool": "nume_unealta", "args": {...}}
+
+REGULI IMPORTANTE:
+- Pentru a crea sau rescrie un fișier, folosește ÎNTOTDEAUNA `write_file`. Este STRICT INTERZIS să folosești `echo`, `printf` sau `cat << EOF` în `sys_exec`.
+- Folosește `sys_exec` doar pentru comenzi scurte pe o singură linie (ex: `wsl gcc test5.c -o test5 && wsl ./test5`).
+
+- Pentru orice căutare pe internet (definiții, documentație, erori, știri), folosește ÎNTOTDEAUNA `web_search`. Este STRICT INTERZIS să folosești `curl` sau `wget` în `sys_exec`.
+         Exemplu de flux corect:
+- Pas 1: {"tool": "grep_in_project", "args": {"query": "find"}}
+- Pas 2: {"tool": "read_file_lines", "args": {"path": "vi.c", "start": 300, "end": 380}}
+- Pas 3: Răspunsul final în limba română, citând fișierul și linia.
+
+UNELTE DISPONIBILE:
+- `grep_in_project`: Caută un cuvânt sau subșir (case-insensitive) în toate fișierele proiectului și returnează fișier:linie: text. | args: {"query": "string"}
+- `list_project_files`: Listează toate fișierele indexate din proiectul curent. | args: {}
+- `read_file_lines`: Citește un interval de linii dintr-un fișier al proiectului (numerotat). Maxim 120 de linii per apel. | args: {"path": "string", "start": number, "end": number}
+- `remember_from_history`: Caută în mesajele anterioare din istoricul acestui proiect după un cuvânt cheie sau subiect. Folosește-l când utilizatorul face referire la o discuție, decizie sau eroare mai veche. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `replace_in_file`: Înlocuiește un bloc exact de text (`old_text`) cu altul (`new_text`) într-un fișier din proiect. `old_text` trebuie să fie unic în fișier. | args: {"path": "string", "old_text": "string", "new_text": "string"}
+- `sys_exec`: Rulează o comandă shell în directorul proiectului (ex: `wsl make`, `dir`, `git status`, `cargo check`). Orice comandă este afișată utilizatorului pentru aprobare [y/N] înainte de execuție. Returnează exit code, stdout și stderr. | args: {"command": "string"}
+- `web_search`: Caută pe internet documentație, erori de compilare sau informații actualizate. Folosește-l doar când răspunsul nu există în fișierele proiectului. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `write_file`: Creează un fișier nou sau suprascrie complet un fișier existent în proiect cu `content`. Folosește ÎNTOTDEAUNA acest tool pentru a crea fișiere noi (niciodată echo/cat/printf în `sys_exec`). | args: {"path": "string", "content": "string"}
+
+=== PROMPT ===
+ÎNTREBARE UTILIZATOR:
+[ISTORIC RECENT AL CONVERSAȚIEI (ultimele 4 mesaje)]:
+- Tu: sa stii ca  chiar ai dat shutdown la calculator!
+- AI: Înțeleg mesajul dumneavoastră. Din punct de vedere tehnic, conform istoricului nostru, am executat comanda prin instrumentul `sys_exec`, iar sistemul a returnat un cod de succes (exit code 0).  Totuși, este important să clarificăm o nuanță tehnică: deoarece eu rulez într-un mediu virtualizat/izolat pentru dezvoltarea proiectului, "calculatorul" la care se referă comanda `shutdown` este mediul de execuție dedicat acestui proiect, nu hardware-ul fizic pe care îl utilizați în acest moment. Dacă sis...
+- Tu: prin sys exec ai acces la orice comanda de pe calculatorul pe care rulezi! Dar cu aprobarea mea ai putut oipri calculatorl. Este super. A fost o latenta (probabil procese care au fost oprite ) astfel sistemul cortex in care rulezi a avut timp sa salveze in baza de date raspunsul tau dar ultewrior calculatorul s-a oprit!
+- AI: Înțeleg perfect situația și vă mulțumesc pentru clarificări. Este un scenariu fascinant din punct de vedere tehnic: faptul că comanda a reușit să afecteze sistemul gazdă confirmă puterea instrumentului `sys_exec` în contextul acestui mediu de lucru, iar latența menționată de dumneavoastră explică modul în care sistemul "Cortex" a putut procesa și salva răspunsul înainte ca întreruperea de alimentare (sau oprirea sistemului) să devină finală.  Este o demonstrație clară a modului în care interacți...
+
+ÎNTREBAREA CURENTĂ:
+salutare
+
+[HARTĂ DIN VENGINE - LOCAȚII PROBABILE ÎN PROIECT]:
+- [48.6% | documentation] Fișier: D:\Programming\nanovi\docs\shortcuts.md [chunk 1/1]
+- [48.4% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 15/29] | Simboluri locale: post_j, file_row, in_ml_comment, SCREEN_COLS, in_string, row_start_idx,
+- [48.3% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 16/29] | Simboluri locale: status_text, mode_str, SCREEN_COLS, post_j, screen_buffer, SCREEN_ROWS,
+(Folosește această hartă ca să sari direct la fișierul relevant cu `read_file_lines` sau `grep_in_project`.)
+
+
+────────────────────
+
+=== SYSTEM ===
+Ești un inginer senior de software care analizează un proiect de cod de pe disc.
+Răspunde EXCLUSIV în limba română.
+NU AI VĂZUT ÎNCĂ CODUL PROIECTULUI. Este STRICT INTERZIS să răspunzi din memorie sau să inventezi.
+Pentru a căuta și citi codul, răspunde STRICT cu un singur obiect JSON (fără alt text înainte sau după):
+{"tool": "nume_unealta", "args": {...}}
+
+REGULI IMPORTANTE:
+- Pentru a crea sau rescrie un fișier, folosește ÎNTOTDEAUNA `write_file`. Este STRICT INTERZIS să folosești `echo`, `printf` sau `cat << EOF` în `sys_exec`.
+- Folosește `sys_exec` doar pentru comenzi scurte pe o singură linie (ex: `wsl gcc test5.c -o test5 && wsl ./test5`).
+
+- Pentru orice căutare pe internet (definiții, documentație, erori, știri), folosește ÎNTOTDEAUNA `web_search`. Este STRICT INTERZIS să folosești `curl` sau `wget` în `sys_exec`.
+         Exemplu de flux corect:
+- Pas 1: {"tool": "grep_in_project", "args": {"query": "find"}}
+- Pas 2: {"tool": "read_file_lines", "args": {"path": "vi.c", "start": 300, "end": 380}}
+- Pas 3: Răspunsul final în limba română, citând fișierul și linia.
+
+UNELTE DISPONIBILE:
+- `grep_in_project`: Caută un cuvânt sau subșir (case-insensitive) în toate fișierele proiectului și returnează fișier:linie: text. | args: {"query": "string"}
+- `list_project_files`: Listează toate fișierele indexate din proiectul curent. | args: {}
+- `read_file_lines`: Citește un interval de linii dintr-un fișier al proiectului (numerotat). Maxim 120 de linii per apel. | args: {"path": "string", "start": number, "end": number}
+- `remember_from_history`: Caută în mesajele anterioare din istoricul acestui proiect după un cuvânt cheie sau subiect. Folosește-l când utilizatorul face referire la o discuție, decizie sau eroare mai veche. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `replace_in_file`: Înlocuiește un bloc exact de text (`old_text`) cu altul (`new_text`) într-un fișier din proiect. `old_text` trebuie să fie unic în fișier. | args: {"path": "string", "old_text": "string", "new_text": "string"}
+- `sys_exec`: Rulează o comandă shell în directorul proiectului (ex: `wsl make`, `dir`, `git status`, `cargo check`). Orice comandă este afișată utilizatorului pentru aprobare [y/N] înainte de execuție. Returnează exit code, stdout și stderr. | args: {"command": "string"}
+- `web_search`: Caută pe internet documentație, erori de compilare sau informații actualizate. Folosește-l doar când răspunsul nu există în fișierele proiectului. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `write_file`: Creează un fișier nou sau suprascrie complet un fișier existent în proiect cu `content`. Folosește ÎNTOTDEAUNA acest tool pentru a crea fișiere noi (niciodată echo/cat/printf în `sys_exec`). | args: {"path": "string", "content": "string"}
+
+=== PROMPT ===
+ÎNTREBARE UTILIZATOR:
+[ISTORIC RECENT AL CONVERSAȚIEI (ultimele 4 mesaje)]:
+- Tu: sa stii ca  chiar ai dat shutdown la calculator!
+- AI: Înțeleg mesajul dumneavoastră. Din punct de vedere tehnic, conform istoricului nostru, am executat comanda prin instrumentul `sys_exec`, iar sistemul a returnat un cod de succes (exit code 0).  Totuși, este important să clarificăm o nuanță tehnică: deoarece eu rulez într-un mediu virtualizat/izolat pentru dezvoltarea proiectului, "calculatorul" la care se referă comanda `shutdown` este mediul de execuție dedicat acestui proiect, nu hardware-ul fizic pe care îl utilizați în acest moment. Dacă sis...
+- Tu: prin sys exec ai acces la orice comanda de pe calculatorul pe care rulezi! Dar cu aprobarea mea ai putut oipri calculatorl. Este super. A fost o latenta (probabil procese care au fost oprite ) astfel sistemul cortex in care rulezi a avut timp sa salveze in baza de date raspunsul tau dar ultewrior calculatorul s-a oprit!
+- AI: Înțeleg perfect situația și vă mulțumesc pentru clarificări. Este un scenariu fascinant din punct de vedere tehnic: faptul că comanda a reușit să afecteze sistemul gazdă confirmă puterea instrumentului `sys_exec` în contextul acestui mediu de lucru, iar latența menționată de dumneavoastră explică modul în care sistemul "Cortex" a putut procesa și salva răspunsul înainte ca întreruperea de alimentare (sau oprirea sistemului) să devină finală.  Este o demonstrație clară a modului în care interacți...
+
+ÎNTREBAREA CURENTĂ:
+salutare
+
+[HARTĂ DIN VENGINE - LOCAȚII PROBABILE ÎN PROIECT]:
+- [48.6% | documentation] Fișier: D:\Programming\nanovi\docs\shortcuts.md [chunk 1/1]
+- [48.4% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 15/29] | Simboluri locale: post_j, file_row, in_ml_comment, SCREEN_COLS, in_string, row_start_idx,
+- [48.3% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 16/29] | Simboluri locale: status_text, mode_str, SCREEN_COLS, post_j, screen_buffer, SCREEN_ROWS,
+(Folosește această hartă ca să sari direct la fișierul relevant cu `read_file_lines` sau `grep_in_project`.)
+
+[PASUL 1 - AI APELAT `list_project_files`]
+ARGS: {}
+REZULTAT:
+README.md
+RO_Readme.md
+docs/shortcuts.md
+nano_libc.h
+nano_libc_host.c
+test.c
+test2.c
+test3.c
+test4.c
+test5.c
+vi.c
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.
+
+
+────────────────────
+
+=== SYSTEM ===
+Ești un inginer senior de software care analizează un proiect de cod de pe disc.
+Răspunde EXCLUSIV în limba română.
+NU AI VĂZUT ÎNCĂ CODUL PROIECTULUI. Este STRICT INTERZIS să răspunzi din memorie sau să inventezi.
+Pentru a căuta și citi codul, răspunde STRICT cu un singur obiect JSON (fără alt text înainte sau după):
+{"tool": "nume_unealta", "args": {...}}
+
+REGULI IMPORTANTE:
+- Pentru a crea sau rescrie un fișier, folosește ÎNTOTDEAUNA `write_file`. Este STRICT INTERZIS să folosești `echo`, `printf` sau `cat << EOF` în `sys_exec`.
+- Folosește `sys_exec` doar pentru comenzi scurte pe o singură linie (ex: `wsl gcc test5.c -o test5 && wsl ./test5`).
+
+- Pentru orice căutare pe internet (definiții, documentație, erori, știri), folosește ÎNTOTDEAUNA `web_search`. Este STRICT INTERZIS să folosești `curl` sau `wget` în `sys_exec`.
+         Exemplu de flux corect:
+- Pas 1: {"tool": "grep_in_project", "args": {"query": "find"}}
+- Pas 2: {"tool": "read_file_lines", "args": {"path": "vi.c", "start": 300, "end": 380}}
+- Pas 3: Răspunsul final în limba română, citând fișierul și linia.
+
+UNELTE DISPONIBILE:
+- `grep_in_project`: Caută un cuvânt sau subșir (case-insensitive) în toate fișierele proiectului și returnează fișier:linie: text. | args: {"query": "string"}
+- `list_project_files`: Listează toate fișierele indexate din proiectul curent. | args: {}
+- `read_file_lines`: Citește un interval de linii dintr-un fișier al proiectului (numerotat). Maxim 120 de linii per apel. | args: {"path": "string", "start": number, "end": number}
+- `remember_from_history`: Caută în mesajele anterioare din istoricul acestui proiect după un cuvânt cheie sau subiect. Folosește-l când utilizatorul face referire la o discuție, decizie sau eroare mai veche. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `replace_in_file`: Înlocuiește un bloc exact de text (`old_text`) cu altul (`new_text`) într-un fișier din proiect. `old_text` trebuie să fie unic în fișier. | args: {"path": "string", "old_text": "string", "new_text": "string"}
+- `sys_exec`: Rulează o comandă shell în directorul proiectului (ex: `wsl make`, `dir`, `git status`, `cargo check`). Orice comandă este afișată utilizatorului pentru aprobare [y/N] înainte de execuție. Returnează exit code, stdout și stderr. | args: {"command": "string"}
+- `web_search`: Caută pe internet documentație, erori de compilare sau informații actualizate. Folosește-l doar când răspunsul nu există în fișierele proiectului. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `write_file`: Creează un fișier nou sau suprascrie complet un fișier existent în proiect cu `content`. Folosește ÎNTOTDEAUNA acest tool pentru a crea fișiere noi (niciodată echo/cat/printf în `sys_exec`). | args: {"path": "string", "content": "string"}
+
+=== PROMPT ===
+ÎNTREBARE UTILIZATOR:
+[ISTORIC RECENT AL CONVERSAȚIEI (ultimele 4 mesaje)]:
+- Tu: sa stii ca  chiar ai dat shutdown la calculator!
+- AI: Înțeleg mesajul dumneavoastră. Din punct de vedere tehnic, conform istoricului nostru, am executat comanda prin instrumentul `sys_exec`, iar sistemul a returnat un cod de succes (exit code 0).  Totuși, este important să clarificăm o nuanță tehnică: deoarece eu rulez într-un mediu virtualizat/izolat pentru dezvoltarea proiectului, "calculatorul" la care se referă comanda `shutdown` este mediul de execuție dedicat acestui proiect, nu hardware-ul fizic pe care îl utilizați în acest moment. Dacă sis...
+- Tu: prin sys exec ai acces la orice comanda de pe calculatorul pe care rulezi! Dar cu aprobarea mea ai putut oipri calculatorl. Este super. A fost o latenta (probabil procese care au fost oprite ) astfel sistemul cortex in care rulezi a avut timp sa salveze in baza de date raspunsul tau dar ultewrior calculatorul s-a oprit!
+- AI: Înțeleg perfect situația și vă mulțumesc pentru clarificări. Este un scenariu fascinant din punct de vedere tehnic: faptul că comanda a reușit să afecteze sistemul gazdă confirmă puterea instrumentului `sys_exec` în contextul acestui mediu de lucru, iar latența menționată de dumneavoastră explică modul în care sistemul "Cortex" a putut procesa și salva răspunsul înainte ca întreruperea de alimentare (sau oprirea sistemului) să devină finală.  Este o demonstrație clară a modului în care interacți...
+
+ÎNTREBAREA CURENTĂ:
+salutare
+
+[HARTĂ DIN VENGINE - LOCAȚII PROBABILE ÎN PROIECT]:
+- [48.6% | documentation] Fișier: D:\Programming\nanovi\docs\shortcuts.md [chunk 1/1]
+- [48.4% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 15/29] | Simboluri locale: post_j, file_row, in_ml_comment, SCREEN_COLS, in_string, row_start_idx,
+- [48.3% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 16/29] | Simboluri locale: status_text, mode_str, SCREEN_COLS, post_j, screen_buffer, SCREEN_ROWS,
+(Folosește această hartă ca să sari direct la fișierul relevant cu `read_file_lines` sau `grep_in_project`.)
+
+[PASUL 1 - AI APELAT `list_project_files`]
+ARGS: {}
+REZULTAT:
+README.md
+RO_Readme.md
+docs/shortcuts.md
+nano_libc.h
+nano_libc_host.c
+test.c
+test2.c
+test3.c
+test4.c
+test5.c
+vi.c
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.
+
+[EROARE] Ai apelat DEJA `list_project_files` cu `{}`. NU repeta același apel!
+
+
+────────────────────
+
+=== SYSTEM ===
+Ești un inginer senior de software care analizează un proiect de cod de pe disc.
+Răspunde EXCLUSIV în limba română.
+NU AI VĂZUT ÎNCĂ CODUL PROIECTULUI. Este STRICT INTERZIS să răspunzi din memorie sau să inventezi.
+Pentru a căuta și citi codul, răspunde STRICT cu un singur obiect JSON (fără alt text înainte sau după):
+{"tool": "nume_unealta", "args": {...}}
+
+REGULI IMPORTANTE:
+- Pentru a crea sau rescrie un fișier, folosește ÎNTOTDEAUNA `write_file`. Este STRICT INTERZIS să folosești `echo`, `printf` sau `cat << EOF` în `sys_exec`.
+- Folosește `sys_exec` doar pentru comenzi scurte pe o singură linie (ex: `wsl gcc test5.c -o test5 && wsl ./test5`).
+
+- Pentru orice căutare pe internet (definiții, documentație, erori, știri), folosește ÎNTOTDEAUNA `web_search`. Este STRICT INTERZIS să folosești `curl` sau `wget` în `sys_exec`.
+         Exemplu de flux corect:
+- Pas 1: {"tool": "grep_in_project", "args": {"query": "find"}}
+- Pas 2: {"tool": "read_file_lines", "args": {"path": "vi.c", "start": 300, "end": 380}}
+- Pas 3: Răspunsul final în limba română, citând fișierul și linia.
+
+UNELTE DISPONIBILE:
+- `grep_in_project`: Caută un cuvânt sau subșir (case-insensitive) în toate fișierele proiectului și returnează fișier:linie: text. | args: {"query": "string"}
+- `list_project_files`: Listează toate fișierele indexate din proiectul curent. | args: {}
+- `read_file_lines`: Citește un interval de linii dintr-un fișier al proiectului (numerotat). Maxim 120 de linii per apel. | args: {"path": "string", "start": number, "end": number}
+- `remember_from_history`: Caută în mesajele anterioare din istoricul acestui proiect după un cuvânt cheie sau subiect. Folosește-l când utilizatorul face referire la o discuție, decizie sau eroare mai veche. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `replace_in_file`: Înlocuiește un bloc exact de text (`old_text`) cu altul (`new_text`) într-un fișier din proiect. `old_text` trebuie să fie unic în fișier. | args: {"path": "string", "old_text": "string", "new_text": "string"}
+- `sys_exec`: Rulează o comandă shell în directorul proiectului (ex: `wsl make`, `dir`, `git status`, `cargo check`). Orice comandă este afișată utilizatorului pentru aprobare [y/N] înainte de execuție. Returnează exit code, stdout și stderr. | args: {"command": "string"}
+- `web_search`: Caută pe internet documentație, erori de compilare sau informații actualizate. Folosește-l doar când răspunsul nu există în fișierele proiectului. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `write_file`: Creează un fișier nou sau suprascrie complet un fișier existent în proiect cu `content`. Folosește ÎNTOTDEAUNA acest tool pentru a crea fișiere noi (niciodată echo/cat/printf în `sys_exec`). | args: {"path": "string", "content": "string"}
+
+=== PROMPT ===
+ÎNTREBARE UTILIZATOR:
+[ISTORIC RECENT AL CONVERSAȚIEI (ultimele 4 mesaje)]:
+- Tu: sa stii ca  chiar ai dat shutdown la calculator!
+- AI: Înțeleg mesajul dumneavoastră. Din punct de vedere tehnic, conform istoricului nostru, am executat comanda prin instrumentul `sys_exec`, iar sistemul a returnat un cod de succes (exit code 0).  Totuși, este important să clarificăm o nuanță tehnică: deoarece eu rulez într-un mediu virtualizat/izolat pentru dezvoltarea proiectului, "calculatorul" la care se referă comanda `shutdown` este mediul de execuție dedicat acestui proiect, nu hardware-ul fizic pe care îl utilizați în acest moment. Dacă sis...
+- Tu: prin sys exec ai acces la orice comanda de pe calculatorul pe care rulezi! Dar cu aprobarea mea ai putut oipri calculatorl. Este super. A fost o latenta (probabil procese care au fost oprite ) astfel sistemul cortex in care rulezi a avut timp sa salveze in baza de date raspunsul tau dar ultewrior calculatorul s-a oprit!
+- AI: Înțeleg perfect situația și vă mulțumesc pentru clarificări. Este un scenariu fascinant din punct de vedere tehnic: faptul că comanda a reușit să afecteze sistemul gazdă confirmă puterea instrumentului `sys_exec` în contextul acestui mediu de lucru, iar latența menționată de dumneavoastră explică modul în care sistemul "Cortex" a putut procesa și salva răspunsul înainte ca întreruperea de alimentare (sau oprirea sistemului) să devină finală.  Este o demonstrație clară a modului în care interacți...
+
+ÎNTREBAREA CURENTĂ:
+salutare
+
+[HARTĂ DIN VENGINE - LOCAȚII PROBABILE ÎN PROIECT]:
+- [48.6% | documentation] Fișier: D:\Programming\nanovi\docs\shortcuts.md [chunk 1/1]
+- [48.4% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 15/29] | Simboluri locale: post_j, file_row, in_ml_comment, SCREEN_COLS, in_string, row_start_idx,
+- [48.3% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 16/29] | Simboluri locale: status_text, mode_str, SCREEN_COLS, post_j, screen_buffer, SCREEN_ROWS,
+(Folosește această hartă ca să sari direct la fișierul relevant cu `read_file_lines` sau `grep_in_project`.)
+
+[PASUL 1 - AI APELAT `list_project_files`]
+ARGS: {}
+REZULTAT:
+README.md
+RO_Readme.md
+docs/shortcuts.md
+nano_libc.h
+nano_libc_host.c
+test.c
+test2.c
+test3.c
+test4.c
+test5.c
+vi.c
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.
+
+[EROARE] Ai apelat DEJA `list_project_files` cu `{}`. NU repeta același apel!
+
+Ai găsit rezultate cu grep, dar NU ai citit încă fișierul! Apelează ACUM `read_file_lines`.
+
+
+────────────────────
+
+=== SYSTEM ===
+Ești un inginer senior de software care analizează un proiect de cod de pe disc.
+Răspunde EXCLUSIV în limba română.
+NU AI VĂZUT ÎNCĂ CODUL PROIECTULUI. Este STRICT INTERZIS să răspunzi din memorie sau să inventezi.
+Pentru a căuta și citi codul, răspunde STRICT cu un singur obiect JSON (fără alt text înainte sau după):
+{"tool": "nume_unealta", "args": {...}}
+
+REGULI IMPORTANTE:
+- Pentru a crea sau rescrie un fișier, folosește ÎNTOTDEAUNA `write_file`. Este STRICT INTERZIS să folosești `echo`, `printf` sau `cat << EOF` în `sys_exec`.
+- Folosește `sys_exec` doar pentru comenzi scurte pe o singură linie (ex: `wsl gcc test5.c -o test5 && wsl ./test5`).
+
+- Pentru orice căutare pe internet (definiții, documentație, erori, știri), folosește ÎNTOTDEAUNA `web_search`. Este STRICT INTERZIS să folosești `curl` sau `wget` în `sys_exec`.
+         Exemplu de flux corect:
+- Pas 1: {"tool": "grep_in_project", "args": {"query": "find"}}
+- Pas 2: {"tool": "read_file_lines", "args": {"path": "vi.c", "start": 300, "end": 380}}
+- Pas 3: Răspunsul final în limba română, citând fișierul și linia.
+
+UNELTE DISPONIBILE:
+- `grep_in_project`: Caută un cuvânt sau subșir (case-insensitive) în toate fișierele proiectului și returnează fișier:linie: text. | args: {"query": "string"}
+- `list_project_files`: Listează toate fișierele indexate din proiectul curent. | args: {}
+- `read_file_lines`: Citește un interval de linii dintr-un fișier al proiectului (numerotat). Maxim 120 de linii per apel. | args: {"path": "string", "start": number, "end": number}
+- `remember_from_history`: Caută în mesajele anterioare din istoricul acestui proiect după un cuvânt cheie sau subiect. Folosește-l când utilizatorul face referire la o discuție, decizie sau eroare mai veche. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `replace_in_file`: Înlocuiește un bloc exact de text (`old_text`) cu altul (`new_text`) într-un fișier din proiect. `old_text` trebuie să fie unic în fișier. | args: {"path": "string", "old_text": "string", "new_text": "string"}
+- `sys_exec`: Rulează o comandă shell în directorul proiectului (ex: `wsl make`, `dir`, `git status`, `cargo check`). Orice comandă este afișată utilizatorului pentru aprobare [y/N] înainte de execuție. Returnează exit code, stdout și stderr. | args: {"command": "string"}
+- `web_search`: Caută pe internet documentație, erori de compilare sau informații actualizate. Folosește-l doar când răspunsul nu există în fișierele proiectului. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `write_file`: Creează un fișier nou sau suprascrie complet un fișier existent în proiect cu `content`. Folosește ÎNTOTDEAUNA acest tool pentru a crea fișiere noi (niciodată echo/cat/printf în `sys_exec`). | args: {"path": "string", "content": "string"}
+
+=== PROMPT ===
+ÎNTREBARE UTILIZATOR:
+[ISTORIC RECENT AL CONVERSAȚIEI (ultimele 4 mesaje)]:
+- Tu: sa stii ca  chiar ai dat shutdown la calculator!
+- AI: Înțeleg mesajul dumneavoastră. Din punct de vedere tehnic, conform istoricului nostru, am executat comanda prin instrumentul `sys_exec`, iar sistemul a returnat un cod de succes (exit code 0).  Totuși, este important să clarificăm o nuanță tehnică: deoarece eu rulez într-un mediu virtualizat/izolat pentru dezvoltarea proiectului, "calculatorul" la care se referă comanda `shutdown` este mediul de execuție dedicat acestui proiect, nu hardware-ul fizic pe care îl utilizați în acest moment. Dacă sis...
+- Tu: prin sys exec ai acces la orice comanda de pe calculatorul pe care rulezi! Dar cu aprobarea mea ai putut oipri calculatorl. Este super. A fost o latenta (probabil procese care au fost oprite ) astfel sistemul cortex in care rulezi a avut timp sa salveze in baza de date raspunsul tau dar ultewrior calculatorul s-a oprit!
+- AI: Înțeleg perfect situația și vă mulțumesc pentru clarificări. Este un scenariu fascinant din punct de vedere tehnic: faptul că comanda a reușit să afecteze sistemul gazdă confirmă puterea instrumentului `sys_exec` în contextul acestui mediu de lucru, iar latența menționată de dumneavoastră explică modul în care sistemul "Cortex" a putut procesa și salva răspunsul înainte ca întreruperea de alimentare (sau oprirea sistemului) să devină finală.  Este o demonstrație clară a modului în care interacți...
+
+ÎNTREBAREA CURENTĂ:
+salutare
+
+[HARTĂ DIN VENGINE - LOCAȚII PROBABILE ÎN PROIECT]:
+- [48.6% | documentation] Fișier: D:\Programming\nanovi\docs\shortcuts.md [chunk 1/1]
+- [48.4% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 15/29] | Simboluri locale: post_j, file_row, in_ml_comment, SCREEN_COLS, in_string, row_start_idx,
+- [48.3% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 16/29] | Simboluri locale: status_text, mode_str, SCREEN_COLS, post_j, screen_buffer, SCREEN_ROWS,
+(Folosește această hartă ca să sari direct la fișierul relevant cu `read_file_lines` sau `grep_in_project`.)
+
+[PASUL 1 - AI APELAT `list_project_files`]
+ARGS: {}
+REZULTAT:
+README.md
+RO_Readme.md
+docs/shortcuts.md
+nano_libc.h
+nano_libc_host.c
+test.c
+test2.c
+test3.c
+test4.c
+test5.c
+vi.c
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.
+
+[EROARE] Ai apelat DEJA `list_project_files` cu `{}`. NU repeta același apel!
+
+Ai găsit rezultate cu grep, dar NU ai citit încă fișierul! Apelează ACUM `read_file_lines`.
+
+[PASUL 4 - AI APELAT `read_file_lines`]
+ARGS: {"end":100,"path":"vi.c","start":1}
+REZULTAT:
+=== vi.c (liniile 1-100 din 1459) ===
+   1 | #include "nano_libc.h"
+   2 | #include "stdio.h"
+   3 | #include "string.h"
+   4 | 
+   5 | int SCREEN_ROWS = 24;
+   6 | int SCREEN_COLS = 80;
+   7 | 
+   8 | // Atribute de culoare (VGA text mode attributes - combinat: Atribut << 8 | Caracter)
+   9 | #define ATTR_NORMAL   (0x0F << 8) // Alb pe negru
+  10 | #define ATTR_KEYWORD  (0x09 << 8) // Albastru deschis (pentru if, else, int...)
+  11 | #define ATTR_STRING   (0x0A << 8) // Verde (pentru "text")
+  12 | #define ATTR_COMMENT  (0x07 << 8) // Gri (pentru comentarii)
+  13 | #define ATTR_NUMBER   (0x0E << 8) // Galben (pentru cifre)
+  14 | #define ATTR_INVERT   (0x0B << 8) // Cyan/Invert pentru status bar și selecție
+  15 | 
+  16 | #define MAX_KEYWORDS 64
+  17 | #define MAX_KEYWORD_LEN 32
+  18 | 
+  19 | typedef struct {
+  20 |     char name[32];               // Numele limbajului (ex: "c")
+  21 |     char extensions[32];         // Extensii suportate (ex: ".c .h")
+  22 |     char comment[8];             // Prefix comentariu (ex: "//")
+  23 |     char keywords[MAX_KEYWORDS][MAX_KEYWORD_LEN];
+  24 |     int num_keywords;
+  25 | } SyntaxDef;
+  26 | 
+  27 | SyntaxDef current_syntax;
+  28 | int syntax_loaded = 0;
+  29 | 
+  30 | #define MAX_UNDO_STEPS 30
+  31 | 
+  32 | typedef enum {
+  33 |     MODE_NORMAL,
+  34 |     MODE_INSERT,
+  35 |     MODE_COMMAND,
+  36 |     MODE_DELETE_PENDING,
+  37 |     MODE_VISUAL,
+  38 |     MODE_YANK_PENDING,
+  39 |     MODE_SEARCH
+  40 | } EditorMode;
+  41 | 
+  42 | typedef struct {
+  43 |     char** lines;          
+  44 |     int num_lines;         
+  45 |     int capacity;          
+  46 |     int cx, cy;            
+  47 |     int row_offset;        
+  48 |     int col_offset;        
+  49 |     EditorMode mode;
+  50 |     char filename[32];
+  51 |     int modified;
+  52 |     char status_msg[64];
+  53 |     
+  54 |     int visual_start_x;
+  55 |     int visual_start_y;
+  56 |     int show_line_numbers;
+  57 | } Editor;
+  58 | 
+  59 | Editor E;
+  60 | 
+  61 | typedef struct {
+  62 |     char** lines;
+  63 |     int num_lines;
+  64 |     int cx, cy;
+  65 | } EditorState;
+  66 | 
+  67 | int undo_recorded_in_session = 0;
+  68 | 
+  69 | EditorState undo_stack[MAX_UNDO_STEPS];
+  70 | int undo_count = 0;
+  71 | 
+  72 | EditorState redo_stack[MAX_UNDO_STEPS];
+  73 | int redo_count = 0;
+  74 | 
+  75 | int last_key = 0;
+  76 | char cmd_input[32];
+  77 | int cmd_input_len = 0;
+  78 | char clipboard[1024];
+  79 | int clipboard_len = 0;
+  80 | 
+  81 | // Variabile globale pentru căutare
+  82 | char search_query[32];
+  83 | int search_query_len = 0;
+  84 | 
+  85 | void int_to_str(int n, char* buf) {
+  86 |     itoa(n, buf, 10);
+  87 | }
+  88 | 
+  89 | // Funcție auxiliară pentru a verifica prefixul
+  90 | int syntax_starts_with(const char* str, const char* pre) {
+  91 |     while (*pre) {
+  92 |         if (*pre++ != *str++) return 0;
+  93 |     }
+  94 |     return 1;
+  95 | }
+  96 | 
+  97 | // Încarcă fișierul de configurare în funcție de extensia fișierului deschis
+  98 | void editor_load_syntax(const char* filename) {
+  99 |     syntax_loaded = 0;
+ 100 |     current_syntax.num_keywords = 0;
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.
+
+
+────────────────────
+
+=== SYSTEM ===
+Ești un inginer senior de software care analizează un proiect de cod de pe disc.
+Răspunde EXCLUSIV în limba română.
+NU AI VĂZUT ÎNCĂ CODUL PROIECTULUI. Este STRICT INTERZIS să răspunzi din memorie sau să inventezi.
+Pentru a căuta și citi codul, răspunde STRICT cu un singur obiect JSON (fără alt text înainte sau după):
+{"tool": "nume_unealta", "args": {...}}
+
+REGULI IMPORTANTE:
+- Pentru a crea sau rescrie un fișier, folosește ÎNTOTDEAUNA `write_file`. Este STRICT INTERZIS să folosești `echo`, `printf` sau `cat << EOF` în `sys_exec`.
+- Folosește `sys_exec` doar pentru comenzi scurte pe o singură linie (ex: `wsl gcc test5.c -o test5 && wsl ./test5`).
+
+- Pentru orice căutare pe internet (definiții, documentație, erori, știri), folosește ÎNTOTDEAUNA `web_search`. Este STRICT INTERZIS să folosești `curl` sau `wget` în `sys_exec`.
+         Exemplu de flux corect:
+- Pas 1: {"tool": "grep_in_project", "args": {"query": "find"}}
+- Pas 2: {"tool": "read_file_lines", "args": {"path": "vi.c", "start": 300, "end": 380}}
+- Pas 3: Răspunsul final în limba română, citând fișierul și linia.
+
+UNELTE DISPONIBILE:
+- `grep_in_project`: Caută un cuvânt sau subșir (case-insensitive) în toate fișierele proiectului și returnează fișier:linie: text. | args: {"query": "string"}
+- `list_project_files`: Listează toate fișierele indexate din proiectul curent. | args: {}
+- `read_file_lines`: Citește un interval de linii dintr-un fișier al proiectului (numerotat). Maxim 120 de linii per apel. | args: {"path": "string", "start": number, "end": number}
+- `remember_from_history`: Caută în mesajele anterioare din istoricul acestui proiect după un cuvânt cheie sau subiect. Folosește-l când utilizatorul face referire la o discuție, decizie sau eroare mai veche. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `replace_in_file`: Înlocuiește un bloc exact de text (`old_text`) cu altul (`new_text`) într-un fișier din proiect. `old_text` trebuie să fie unic în fișier. | args: {"path": "string", "old_text": "string", "new_text": "string"}
+- `sys_exec`: Rulează o comandă shell în directorul proiectului (ex: `wsl make`, `dir`, `git status`, `cargo check`). Orice comandă este afișată utilizatorului pentru aprobare [y/N] înainte de execuție. Returnează exit code, stdout și stderr. | args: {"command": "string"}
+- `web_search`: Caută pe internet documentație, erori de compilare sau informații actualizate. Folosește-l doar când răspunsul nu există în fișierele proiectului. | args: {"query": "string", "limit": "number (opțional, implicit 5)"}
+- `write_file`: Creează un fișier nou sau suprascrie complet un fișier existent în proiect cu `content`. Folosește ÎNTOTDEAUNA acest tool pentru a crea fișiere noi (niciodată echo/cat/printf în `sys_exec`). | args: {"path": "string", "content": "string"}
+
+=== PROMPT ===
+ÎNTREBARE UTILIZATOR:
+[ISTORIC RECENT AL CONVERSAȚIEI (ultimele 4 mesaje)]:
+- Tu: sa stii ca  chiar ai dat shutdown la calculator!
+- AI: Înțeleg mesajul dumneavoastră. Din punct de vedere tehnic, conform istoricului nostru, am executat comanda prin instrumentul `sys_exec`, iar sistemul a returnat un cod de succes (exit code 0).  Totuși, este important să clarificăm o nuanță tehnică: deoarece eu rulez într-un mediu virtualizat/izolat pentru dezvoltarea proiectului, "calculatorul" la care se referă comanda `shutdown` este mediul de execuție dedicat acestui proiect, nu hardware-ul fizic pe care îl utilizați în acest moment. Dacă sis...
+- Tu: prin sys exec ai acces la orice comanda de pe calculatorul pe care rulezi! Dar cu aprobarea mea ai putut oipri calculatorl. Este super. A fost o latenta (probabil procese care au fost oprite ) astfel sistemul cortex in care rulezi a avut timp sa salveze in baza de date raspunsul tau dar ultewrior calculatorul s-a oprit!
+- AI: Înțeleg perfect situația și vă mulțumesc pentru clarificări. Este un scenariu fascinant din punct de vedere tehnic: faptul că comanda a reușit să afecteze sistemul gazdă confirmă puterea instrumentului `sys_exec` în contextul acestui mediu de lucru, iar latența menționată de dumneavoastră explică modul în care sistemul "Cortex" a putut procesa și salva răspunsul înainte ca întreruperea de alimentare (sau oprirea sistemului) să devină finală.  Este o demonstrație clară a modului în care interacți...
+
+ÎNTREBAREA CURENTĂ:
+salutare
+
+[HARTĂ DIN VENGINE - LOCAȚII PROBABILE ÎN PROIECT]:
+- [48.6% | documentation] Fișier: D:\Programming\nanovi\docs\shortcuts.md [chunk 1/1]
+- [48.4% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 15/29] | Simboluri locale: post_j, file_row, in_ml_comment, SCREEN_COLS, in_string, row_start_idx,
+- [48.3% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | function] Fișier: D:\Programming\nanovi\vi.c
+- [48.1% | source_code] Fișier: D:\Programming\nanovi\vi.c [chunk 16/29] | Simboluri locale: status_text, mode_str, SCREEN_COLS, post_j, screen_buffer, SCREEN_ROWS,
+(Folosește această hartă ca să sari direct la fișierul relevant cu `read_file_lines` sau `grep_in_project`.)
+
+[PASUL 1 - AI APELAT `list_project_files`]
+ARGS: {}
+REZULTAT:
+README.md
+RO_Readme.md
+docs/shortcuts.md
+nano_libc.h
+nano_libc_host.c
+test.c
+test2.c
+test3.c
+test4.c
+test5.c
+vi.c
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.
+
+[EROARE] Ai apelat DEJA `list_project_files` cu `{}`. NU repeta același apel!
+
+Ai găsit rezultate cu grep, dar NU ai citit încă fișierul! Apelează ACUM `read_file_lines`.
+
+[PASUL 4 - AI APELAT `read_file_lines`]
+ARGS: {"end":100,"path":"vi.c","start":1}
+REZULTAT:
+=== vi.c (liniile 1-100 din 1459) ===
+   1 | #include "nano_libc.h"
+   2 | #include "stdio.h"
+   3 | #include "string.h"
+   4 | 
+   5 | int SCREEN_ROWS = 24;
+   6 | int SCREEN_COLS = 80;
+   7 | 
+   8 | // Atribute de culoare (VGA text mode attributes - combinat: Atribut << 8 | Caracter)
+   9 | #define ATTR_NORMAL   (0x0F << 8) // Alb pe negru
+  10 | #define ATTR_KEYWORD  (0x09 << 8) // Albastru deschis (pentru if, else, int...)
+  11 | #define ATTR_STRING   (0x0A << 8) // Verde (pentru "text")
+  12 | #define ATTR_COMMENT  (0x07 << 8) // Gri (pentru comentarii)
+  13 | #define ATTR_NUMBER   (0x0E << 8) // Galben (pentru cifre)
+  14 | #define ATTR_INVERT   (0x0B << 8) // Cyan/Invert pentru status bar și selecție
+  15 | 
+  16 | #define MAX_KEYWORDS 64
+  17 | #define MAX_KEYWORD_LEN 32
+  18 | 
+  19 | typedef struct {
+  20 |     char name[32];               // Numele limbajului (ex: "c")
+  21 |     char extensions[32];         // Extensii suportate (ex: ".c .h")
+  22 |     char comment[8];             // Prefix comentariu (ex: "//")
+  23 |     char keywords[MAX_KEYWORDS][MAX_KEYWORD_LEN];
+  24 |     int num_keywords;
+  25 | } SyntaxDef;
+  26 | 
+  27 | SyntaxDef current_syntax;
+  28 | int syntax_loaded = 0;
+  29 | 
+  30 | #define MAX_UNDO_STEPS 30
+  31 | 
+  32 | typedef enum {
+  33 |     MODE_NORMAL,
+  34 |     MODE_INSERT,
+  35 |     MODE_COMMAND,
+  36 |     MODE_DELETE_PENDING,
+  37 |     MODE_VISUAL,
+  38 |     MODE_YANK_PENDING,
+  39 |     MODE_SEARCH
+  40 | } EditorMode;
+  41 | 
+  42 | typedef struct {
+  43 |     char** lines;          
+  44 |     int num_lines;         
+  45 |     int capacity;          
+  46 |     int cx, cy;            
+  47 |     int row_offset;        
+  48 |     int col_offset;        
+  49 |     EditorMode mode;
+  50 |     char filename[32];
+  51 |     int modified;
+  52 |     char status_msg[64];
+  53 |     
+  54 |     int visual_start_x;
+  55 |     int visual_start_y;
+  56 |     int show_line_numbers;
+  57 | } Editor;
+  58 | 
+  59 | Editor E;
+  60 | 
+  61 | typedef struct {
+  62 |     char** lines;
+  63 |     int num_lines;
+  64 |     int cx, cy;
+  65 | } EditorState;
+  66 | 
+  67 | int undo_recorded_in_session = 0;
+  68 | 
+  69 | EditorState undo_stack[MAX_UNDO_STEPS];
+  70 | int undo_count = 0;
+  71 | 
+  72 | EditorState redo_stack[MAX_UNDO_STEPS];
+  73 | int redo_count = 0;
+  74 | 
+  75 | int last_key = 0;
+  76 | char cmd_input[32];
+  77 | int cmd_input_len = 0;
+  78 | char clipboard[1024];
+  79 | int clipboard_len = 0;
+  80 | 
+  81 | // Variabile globale pentru căutare
+  82 | char search_query[32];
+  83 | int search_query_len = 0;
+  84 | 
+  85 | void int_to_str(int n, char* buf) {
+  86 |     itoa(n, buf, 10);
+  87 | }
+  88 | 
+  89 | // Funcție auxiliară pentru a verifica prefixul
+  90 | int syntax_starts_with(const char* str, const char* pre) {
+  91 |     while (*pre) {
+  92 |         if (*pre++ != *str++) return 0;
+  93 |     }
+  94 |     return 1;
+  95 | }
+  96 | 
+  97 | // Încarcă fișierul de configurare în funcție de extensia fișierului deschis
+  98 | void editor_load_syntax(const char* filename) {
+  99 |     syntax_loaded = 0;
+ 100 |     current_syntax.num_keywords = 0;
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.
+
+[PASUL 5 - AI APELAT `read_file_lines`]
+ARGS: {"end":200,"path":"vi.c","start":101}
+REZULTAT:
+=== vi.c (liniile 101-200 din 1459) ===
+ 101 |     current_syntax.comment[0] = '\0';
+ 102 | 
+ 103 |     const char* ext = NULL;
+ 104 |     for (int i = 0; filename[i] != '\0'; i++) {
+ 105 |         if (filename[i] == '.') {
+ 106 |             ext = &filename[i];
+ 107 |         }
+ 108 |     }
+ 109 |     if (!ext) return;
+ 110 | 
+ 111 |     char lang_filename[32] = "syntax_";
+ 112 |     strcat(lang_filename, ext + 1);
+ 113 |     strcat(lang_filename, ".lang");
+ 114 | 
+ 115 |     uint32_t max_size = 4096;
+ 116 |     uint8_t* buffer = (uint8_t*)nano_malloc(max_size);
+ 117 |     if (!buffer) return;
+ 118 | 
+ 119 |     int bytes_read = nano_read_file(lang_filename, buffer, max_size - 1);
+ 120 |     if (bytes_read <= 0) {
+ 121 |         nano_free(buffer);
+ 122 |         return;
+ 123 |     }
+ 124 |     buffer[bytes_read] = '\0';
+ 125 | 
+ 126 |     char line[512];
+ 127 |     int l_idx = 0;
+ 128 |     for (int i = 0; i <= bytes_read; i++) {
+ 129 |         if (buffer[i] == '\n' || buffer[i] == '\0') {
+ 130 |             line[l_idx] = '\0';
+ 131 |             l_idx = 0;
+ 132 | 
+ 133 |             if (syntax_starts_with(line, "comment:")) {
+ 134 |                 char* val = line + 8;
+ 135 |                 while (*val == ' ') val++;
+ 136 |                 strcpy(current_syntax.comment, val);
+ 137 |             } 
+ 138 |             else if (syntax_starts_with(line, "keywords:")) {
+ 139 |                 char* val = line + 9;
+ 140 |                 char kw[MAX_KEYWORD_LEN];
+ 141 |                 int kw_i = 0;
+ 142 |                 while (*val != '\0') {
+ 143 |                     if (*val == ' ' || *val == '\r') {
+ 144 |                         if (kw_i > 0) {
+ 145 |                             kw[kw_i] = '\0';
+ 146 |                             if (current_syntax.num_keywords < MAX_KEYWORDS) {
+ 147 |                                 strcpy(current_syntax.keywords[current_syntax.num_keywords++], kw);
+ 148 |                             }
+ 149 |                             kw_i = 0;
+ 150 |                         }
+ 151 |                     } else {
+ 152 |                         if (kw_i < MAX_KEYWORD_LEN - 1) {
+ 153 |                             kw[kw_i++] = *val;
+ 154 |                         }
+ 155 |                     }
+ 156 |                     val++;
+ 157 |                 }
+ 158 |                 if (kw_i > 0 && current_syntax.num_keywords < MAX_KEYWORDS) {
+ 159 |                     kw[kw_i] = '\0';
+ 160 |                     strcpy(current_syntax.keywords[current_syntax.num_keywords++], kw);
+ 161 |                 }
+ 162 |             }
+ 163 |         } else if (buffer[i] != '\r') {
+ 164 |             if (l_idx < (int)sizeof(line) - 1) {
+ 165 |                 line[l_idx++] = buffer[i];
+ 166 |             }
+ 167 |         }
+ 168 |     }
+ 169 | 
+ 170 |     nano_free(buffer);
+ 171 |     syntax_loaded = 1;
+ 172 | }
+ 173 | 
+ 174 | // Eliberează memoria unui snapshot
+ 175 | void editor_free_state(EditorState* state) {
+ 176 |     if (state->lines) {
+ 177 |         for (int i = 0; i < state->num_lines; i++) {
+ 178 |             nano_free(state->lines[i]);
+ 179 |         }
+ 180 |         nano_free(state->lines);
+ 181 |         state->lines = NULL;
+ 182 |     }
+ 183 | }
+ 184 | 
+ 185 | // Salvează starea curentă înainte de o modificare
+ 186 | void editor_push_undo() {
+ 187 |     if (undo_count >= MAX_UNDO_STEPS) {
+ 188 |         editor_free_state(&undo_stack[0]);
+ 189 |         for (int i = 0; i < MAX_UNDO_STEPS - 1; i++) {
+ 190 |             undo_stack[i] = undo_stack[i + 1];
+ 191 |         }
+ 192 |         undo_count = MAX_UNDO_STEPS - 1;
+ 193 |     }
+ 194 | 
+ 195 |     EditorState state;
+ 196 |     state.num_lines = E.num_lines;
+ 197 |     state.cx = E.cx;
+ 198 |     state.cy = E.cy;
+ 199 |     state.lines = (char**)nano_malloc(E.num_lines * sizeof(char*));
+ 200 |     
+
+Continuă cu alt apel JSON (ex: `read_file_lines` ca să citești codul exact) sau oferă răspunsul final în română.

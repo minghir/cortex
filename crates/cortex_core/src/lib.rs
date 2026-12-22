@@ -3,8 +3,14 @@ pub mod indexer;
 pub mod rag_chat;
 pub mod types;
 pub mod vengine_store;
+pub mod agent;
+pub mod tools;
 
-pub use vengine_store::{VChatMessage, VEngineStore, VMemoryHit, VSourceFile};
+pub use agent::AgentEvent;
+
+pub use vengine_store::{
+    ArchitectureDecision, SqlQueryResult, VChatMessage, VEngineStore, VMemoryHit, VSourceFile,
+};
 
 use cortex_parser::parser_for_project_type;
 use indexer::{CodeIndexer, IndexStats};
@@ -19,6 +25,21 @@ pub struct CortexEngine {
     store: VEngineStore,
 }
 
+fn default_vdb_path() -> std::path::PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(local_app_data).join("cortex");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("cortex_brain.vdb");
+    }
+    std::path::PathBuf::from("data").join("cortex_brain.vdb")
+}
+
+fn clean_windows_path(p: &Path) -> String {
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = canon.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
 impl CortexEngine {
     /// Inițializează motorul vEngine local (`libvengine.dll` + fișier `.vdb`)
     pub fn open<P: AsRef<Path>, Q: AsRef<Path>>(dll_path: P, db_path: Q) -> Result<Self, BoxError> {
@@ -28,16 +49,34 @@ impl CortexEngine {
     }
 
     /// Citește `VENGINE_DLL_PATH` / `VENGINE_DB_PATH` din `.env` (cu fallback-uri implicite)
-    pub fn connect(db_path_override: Option<&str>) -> Result<Self, BoxError> {
-        let _ = dotenvy::dotenv();
+    pub fn connect(db_path: Option<&str>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let dll_path = std::env::var("VENGINE_DLL_PATH")
             .unwrap_or_else(|_| "libvengine.dll".to_string());
-        let db_path = match db_path_override {
-            Some(p) if !p.trim().is_empty() => p.to_string(),
-            _ => std::env::var("VENGINE_DB_PATH")
-                .unwrap_or_else(|_| "data/cortex_brain.vdb".to_string()),
+
+        let resolved_db_path = match db_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+        {
+            Some(p) => p,
+            None => match std::env::var("VENGINE_DB_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(env_p) => std::path::PathBuf::from(env_p),
+                None => default_vdb_path(),
+            },
         };
-        Self::open(dll_path, db_path)
+
+        eprintln!(
+            "[CortexEngine] DLL: {} | VDB: {}",
+            dll_path,
+            resolved_db_path.display()
+        );
+
+        let store = VEngineStore::open(&dll_path, &resolved_db_path)?;
+        Ok(Self { store })
     }
 
     pub fn from_store(store: VEngineStore) -> Self {
@@ -57,13 +96,9 @@ impl CortexEngine {
         project_id: i64,
         root_path: &Path,
     ) -> Result<ProjectDto, BoxError> {
-        let canon = std::fs::canonicalize(root_path)
-            .unwrap_or_else(|_| root_path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-
+        let clean = clean_windows_path(root_path);
         self.store
-            .update_project_root(project_id, &canon)
+            .update_project_root(project_id, Some(&clean))
             .map_err(|e| e.into())
     }
 
@@ -102,10 +137,7 @@ impl CortexEngine {
         project_type: Option<&str>,
         create_if_missing: bool,
     ) -> Result<Option<ProjectDto>, BoxError> {
-        let canon_root = root_path
-            .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())))
-            .map(|p| p.to_string_lossy().into_owned());
-
+        let canon_root = root_path.map(clean_windows_path);
         let projects = self.store.list_projects().map_err(|e| -> BoxError { e.into() })?;
 
         if let Some(pid) = project_id {
@@ -115,7 +147,10 @@ impl CortexEngine {
         }
 
         if let Some(ref rp) = canon_root {
-            if let Some(found) = projects.iter().find(|p| p.root_path.as_deref() == Some(rp.as_str())) {
+            if let Some(found) = projects
+                .iter()
+                .find(|p| p.root_path.as_deref().map(|r| r.strip_prefix(r"\\?\").unwrap_or(r)) == Some(rp.as_str()))
+            {
                 return Ok(Some(found.clone()));
             }
         }
@@ -146,14 +181,20 @@ impl CortexEngine {
             .store
             .get_project(project_id)
             .ok_or("Proiectul nu a fost găsit")?;
-        let root_path = project
+        let raw_root = project
             .root_path
-            .ok_or("Proiectul nu are root_path configurat")?;
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Proiectul nu are root_path configurat (deschide folderul în RED)")?;
 
+        let clean_root = raw_root.strip_prefix(r"\\?\").unwrap_or(raw_root);
         let parser = parser_for_project_type(&project.project_type);
         CodeIndexer::new(self.store.clone())
-            .index_and_store(project_id, &root_path, parser.as_ref())
-            .await
+            .reindex_and_store(project_id, clean_root, parser.as_ref())
+            .await?;
+        self.store.save().map_err(|e| -> BoxError { e.into() })?;
+        Ok(())
     }
 
     pub async fn index_files(
@@ -192,4 +233,28 @@ impl CortexEngine {
             )
             .await
     }
+
+    pub async fn ask_with_events(
+        &self,
+        project_id: i64,
+        query: &str,
+        provider: &str,
+        ollama_model: Option<String>,
+        active_file: Option<RemoteFilePayload>,
+        mentioned_files: Vec<RemoteFilePayload>,
+        event_tx: Option<std::sync::mpsc::Sender<AgentEvent>>,
+    ) -> Result<ApiChatReply, BoxError> {
+        RagChat::new(self.store.clone())
+            .ask_from_api_with_events(
+                project_id,
+                query,
+                provider,
+                ollama_model,
+                active_file,
+                mentioned_files,
+                event_tx,
+            )
+            .await
+    }
+
 }

@@ -5,7 +5,11 @@ use cortex_parser::parser_for_project_type;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use serde::{Deserialize, Serialize};
+use crate::AgentEvent;
 use crate::vengine_store::VEngineStore;
+use crate::agent::run_agent_loop;
+use crate::tools::{ToolContext, ToolRegistry};
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -14,6 +18,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
+
+fn rag_system_instruction(project_persona: Option<&str>) -> &str {
+    project_persona.filter(|s| !s.trim().is_empty()).unwrap_or(
+        "Ești un inginer senior de software. Răspunde ÎNTOTDEAUNA în limba română, concis, direct și tehnic. Folosește EXCLUSIV tipurile, variabilele, convențiile și funcțiile care apar explicit în CONTEXT DIN PROIECT. Este STRICT INTERZIS să inventezi funcții, structuri sau fișiere care nu există în context și să repeți același sfat generic la mai multe puncte. Dacă o bucată de cod lipsește din context, menționează exact ce lipsește."
+    )
+}
 
 pub struct ApiChatReply {
     pub answer: String,
@@ -60,9 +70,32 @@ struct ChatMessage {
     content: String,
 }
 
+fn emit_rag_prompt(
+    event_tx: Option<&std::sync::mpsc::Sender<AgentEvent>>,
+    system: &str,
+    history: &[ChatMessage],
+    prompt: &str,
+) {
+    if let Some(tx) = event_tx {
+        let mut messages = history.iter()
+            .map(|message| format!("=== {} ===\n{}", message.role, message.content))
+            .collect::<Vec<_>>();
+        messages.push(format!("=== user ===\n{prompt}"));
+        let _ = tx.send(AgentEvent::PromptSent {
+            system: system.to_string(),
+            prompt: messages.join("\n\n"),
+        });
+    }
+}
+
 #[derive(Serialize)]
 struct OllamaOptions {
     num_ctx: u32,
+    temperature: f32,
+    repeat_penalty: f32,
+    repeat_last_n: i32,
+    top_p: f32,
+    num_predict: i32,
 }
 
 #[derive(Serialize)]
@@ -70,8 +103,11 @@ struct ChatReq {
     model: String,
     messages: Vec<ChatMessage>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
     options: OllamaOptions,
 }
+
 
 #[derive(Deserialize)]
 struct ChatResMessage {
@@ -344,7 +380,28 @@ impl RagChat {
         Ok(full_files)
     }
 
-    /// Atașează direct de pe HDD (din `root_path`) primele `max_files` fișiere găsite în `context_list`
+        fn file_attachment_priority(path: &str) -> u8 {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".c")
+            || lower.ends_with(".cpp")
+            || lower.ends_with(".cc")
+            || lower.ends_with(".rs")
+            || lower.ends_with(".py")
+            || lower.ends_with(".js")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".go")
+            || lower.ends_with(".java")
+        {
+            0 // implementare (prioritate maximă)
+        } else if lower.ends_with(".h") || lower.ends_with(".hpp") {
+            1 // headere
+        } else {
+            2 // documentație (.md, .txt etc.)
+        }
+    }
+
+    /// Atașează direct de pe HDD (din `root_path`) primele `max_files` fișiere găsite în `context_list`,
+    /// prioritizând fișierele de cod sursă în fața headerelor și a documentației.
     fn attach_top_rag_files_from_disk(
         root_path: Option<&str>,
         context_list: &[String],
@@ -352,11 +409,10 @@ impl RagChat {
         seen_keys: &mut HashSet<String>,
         max_files: usize,
     ) {
-        let mut attached = 0usize;
-        for ctx in context_list {
-            if attached >= max_files {
-                break;
-            }
+        let mut candidates: Vec<(u8, usize, String)> = Vec::new();
+        let mut queued_keys: HashSet<String> = HashSet::new();
+
+        for (idx, ctx) in context_list.iter().enumerate() {
             let rel_path = ctx
                 .lines()
                 .next()
@@ -370,11 +426,26 @@ impl RagChat {
             }
 
             let keys = Self::file_identity_keys(rel_path, None);
-            if seen_keys.iter().any(|k| keys.contains(k)) {
+            if seen_keys.iter().any(|k| keys.contains(k))
+                || Self::already_seen_or_mark(&mut queued_keys, &keys)
+            {
                 continue;
             }
 
-            if let Some(disk_content) = Self::read_from_project_disk(root_path, rel_path) {
+            candidates.push((Self::file_attachment_priority(rel_path), idx, rel_path.to_string()));
+        }
+
+        // Sortează: întâi fișiere de implementare (0), apoi headere (1), apoi docs (2);
+        // la egalitate, păstrează ordinea din vEngine (idx).
+        candidates.sort_by_key(|(prio, idx, _)| (*prio, *idx));
+
+        let mut attached = 0usize;
+        for (_, _, rel_path) in candidates {
+            if attached >= max_files {
+                break;
+            }
+            let keys = Self::file_identity_keys(&rel_path, None);
+            if let Some(disk_content) = Self::read_from_project_disk(root_path, &rel_path) {
                 if !disk_content.is_empty() && disk_content.len() <= MAX_FULL_FILE_BYTES {
                     Self::already_seen_or_mark(seen_keys, &keys);
                     println!(
@@ -384,12 +455,13 @@ impl RagChat {
                     );
                     let formatted =
                         format!("=== FIȘIER COMPLET (HDD): {} ===\n{}", rel_path, disk_content);
-                    full_files.push((rel_path.to_string(), formatted));
+                    full_files.push((rel_path, formatted));
                     attached += 1;
                 }
             }
         }
     }
+
 
     async fn call_gemini_with_usage(
         &self,
@@ -458,25 +530,69 @@ impl RagChat {
             contents,
         };
 
-        let response = self
-            .client
-            .post(&url)
-            .header("x-goog-api-key", api_key)
-            .json(&req)
-            .send()
-            .await?;
+                let max_attempts = 3u64;
+        let mut body = String::new();
+        let mut succeeded = false;
+        let mut last_err = String::new();
 
-        let status = response.status();
-        let body = response.text().await?;
+        for attempt in 1..=max_attempts {
+            match self
+                .client
+                .post(&url)
+                .header("x-goog-api-key", &api_key)
+                .json(&req)
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    let status = response.status();
+                    let text = response.text().await.unwrap_or_default();
 
-        if !status.is_success() {
-            if let Ok(parsed) = serde_json::from_str::<GeminiGenerateRes>(&body) {
-                if let Some(err) = parsed.error {
-                    return Err(format!("Gemini HTTP {}: {}", status, err.message).into());
+                    if status.is_success() {
+                        body = text;
+                        succeeded = true;
+                        break;
+                    }
+
+                    let err_msg = serde_json::from_str::<GeminiGenerateRes>(&text)
+                        .ok()
+                        .and_then(|p| p.error.map(|e| e.message))
+                        .unwrap_or(text);
+
+                    last_err = format!("Gemini HTTP {}: {}", status, err_msg);
+
+                    let code = status.as_u16();
+                    if (code == 503 || code == 429) && attempt < max_attempts {
+                        let wait = attempt * 2;
+                        eprintln!(
+                            "   ⏳ [GEMINI] Eroare temporară ({}). Reîncerc în {}s ({}/{})...",
+                            status, wait, attempt, max_attempts
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                        continue;
+                    }
+
+                    return Err(last_err.into());
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt < max_attempts {
+                        let wait = attempt * 2;
+                        eprintln!(
+                            "   ⏳ [GEMINI] Eroare rețea ({}). Reîncerc în {}s ({}/{})...",
+                            last_err, wait, attempt, max_attempts
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                        continue;
+                    }
                 }
             }
-            return Err(format!("Gemini HTTP {}: {}", status, body).into());
         }
+
+        if !succeeded {
+            return Err(last_err.into());
+        }
+
 
         let res: GeminiGenerateRes = serde_json::from_str(&body)
             .map_err(|e| format!("Răspuns JSON invalid de la Gemini: {} | Body: {}", e, body))?;
@@ -539,6 +655,7 @@ impl RagChat {
         history: &[ChatMessage],
         prompt: &str,
         ollama_model: Option<&str>,
+        event_tx: Option<&std::sync::mpsc::Sender<crate::agent::AgentEvent>>, // <--- nou
     ) -> Result<String, BoxError> {
         let mut messages = Vec::new();
         if let Some(sys) = system_instruction {
@@ -562,12 +679,15 @@ impl RagChat {
         let url = ollama_url("/api/chat");
 
         let total_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
-        eprintln!(
-            "   🤖 [OLLAMA] Trimis la {} | model efectiv: {} | mesaje: {} | total_caractere: {}",
-            url,
-            model,
-            messages.len(),
-            total_chars
+        crate::agent::emit_log(
+            event_tx,
+            format!(
+                "🤖 [OLLAMA] Trimis la {} | model efectiv: {} | mesaje: {} | total_caractere: {}",
+                url,
+                model,
+                messages.len(),
+                total_chars
+            ),
         );
 
         let log_full_prompt = std::env::var("CORTEX_LOG_PROMPT")
@@ -580,19 +700,28 @@ impl RagChat {
             .unwrap_or(false);
 
         if log_full_prompt {
-            eprintln!("   ================ PAYLOAD OLLAMA START ================");
+            crate::agent::emit_log(event_tx, "================ PAYLOAD OLLAMA START ================");
             for (idx, msg) in messages.iter().enumerate() {
-                eprintln!("   --- [{}] role={} ---\n{}", idx, msg.role, msg.content);
+                crate::agent::emit_log(
+                    event_tx,
+                    format!("--- [{}] role={} ---\n{}", idx, msg.role, msg.content),
+                );
             }
-            eprintln!("   ================= PAYLOAD OLLAMA END =================");
+            crate::agent::emit_log(event_tx, "================= PAYLOAD OLLAMA END =================");
         }
 
         let req = ChatReq {
             model,
             messages,
             stream: false,
+            think: Some(false),
             options: OllamaOptions {
                 num_ctx: OLLAMA_NUM_CTX,
+                temperature: 0.2,
+                repeat_penalty: 1.15,
+                repeat_last_n: 128,
+                top_p: 0.9,
+                num_predict: 4096,
             },
         };
 
@@ -605,8 +734,17 @@ impl RagChat {
         }
 
         let res = response.json::<ChatRes>().await?;
+        if res.message.content.trim().is_empty() {
+            return Err(
+                "Ollama a returnat un răspuns gol (posibil `num_predict` epuizat în thinking)."
+                    .into(),
+            );
+        }
+
         Ok(res.message.content)
     }
+
+
 
 
     fn has_ambiguous_reference(query_lower: &str) -> bool {
@@ -726,7 +864,7 @@ impl RagChat {
         );
 
         let raw = match provider {
-            LlmProvider::Ollama => self.call_ollama(None, &[], &prompt, ollama_model).await?,
+            LlmProvider::Ollama => self.call_ollama(None, &[], &prompt, ollama_model, None).await?,
             LlmProvider::Google => {
                 let contents = vec![GeminiContent {
                     role: Some("user".to_string()),
@@ -874,13 +1012,16 @@ impl RagChat {
         history: &[ChatMessage],
         provider: LlmProvider,
         ollama_model: Option<&str>,
+        project_persona: Option<&str>,
+        event_tx: Option<&std::sync::mpsc::Sender<AgentEvent>>,
     ) -> Result<(String, TokenUsageDto), BoxError> {
-        let system_instruction = "Ești un inginer senior de software. Răspunde ÎNTOTDEAUNA în limba română, concis, direct și tehnic. Folosește EXCLUSIV tipurile, variabilele, convențiile și funcțiile care apar explicit în CONTEXT DIN PROIECT. Este STRICT INTERZIS să inventezi funcții, structuri sau fișiere care nu există în context și să repeți același sfat generic la mai multe puncte. Dacă o bucată de cod lipsește din context, menționează exact ce lipsește.";
+        let system_instruction = rag_system_instruction(project_persona);
+        emit_rag_prompt(event_tx, system_instruction, history, prompt);
 
         match provider {
             LlmProvider::Ollama => {
                 let answer = self
-                    .call_ollama(Some(system_instruction), history, prompt, ollama_model)
+                    .call_ollama(Some(system_instruction), history, prompt, ollama_model, event_tx)
                     .await?;
                 Ok((answer, TokenUsageDto::default()))
             }
@@ -918,14 +1059,220 @@ impl RagChat {
         history: &[ChatMessage],
         provider: LlmProvider,
         ollama_model: Option<&str>,
+        project_persona: Option<&str>,
     ) -> Result<String, BoxError> {
         let (answer, _) = self
-            .generate_answer_with_usage(prompt, history, provider, ollama_model)
+            .generate_answer_with_usage(prompt, history, provider, ollama_model, project_persona, None)
             .await?;
         Ok(answer)
     }
-
     
+        /// Returnează o hartă compactă (top K indicii) din vEngine pentru a ghida agentul din pasul 1.
+    async fn build_vengine_hints(
+        &self,
+        project_id: i64,
+        query: &str,
+        top_k: usize,
+        event_tx: Option<&std::sync::mpsc::Sender<crate::agent::AgentEvent>>,
+    ) -> Option<String> {
+        let embedding = self.get_query_embedding(query).await.ok()?;
+
+        // Prag minim 0.35 ca să nu injectăm zgomot în scratchpad
+        let hits = self
+            .store
+            .search_memories(project_id, &embedding, top_k, 0.35)
+            .ok()?;
+
+        if hits.is_empty() {
+            return None;
+        }
+
+        let lines: Vec<String> = hits
+            .iter()
+            .map(|h| {
+                // Luăm doar prima linie ne-goală ca să păstrăm harta scurtă în scratchpad
+                let preview: String = h
+                    .content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .take(140)
+                    .collect();
+                format!(
+                    "- [{:.1}% | {}] {}",
+                    h.similarity * 100.0,
+                    h.content_type,
+                    preview
+                )
+            })
+            .collect();
+
+        crate::agent::emit_log(
+            event_tx,
+            format!("🧭 [vEngine] Injectez {} indicii în scratchpad.", lines.len()),
+        );
+        Some(lines.join("\n"))
+    }
+
+
+    async fn run_with_agent(
+        &self,
+        project_id: i64,
+        root_path: &Path,
+        query: &str,
+        //_history: &[ChatMessage],
+        history: &[ChatMessage],
+        provider: LlmProvider,
+        ollama_model: Option<&str>,
+        project_persona: Option<&str>,
+        event_tx: Option<&std::sync::mpsc::Sender<crate::agent::AgentEvent>>, // <--- 1. parametru nou
+    ) -> Result<String, BoxError> {
+        let registry = ToolRegistry::default_registry();
+        let ctx = ToolContext {
+            project_id,
+            root_path: root_path.to_path_buf(),
+            store: self.store.clone(),
+            event_tx: event_tx.cloned(),
+        };
+
+        let vengine_hints = self
+            .build_vengine_hints(project_id, query, 5, event_tx)
+            .await;
+
+            // 1. Păstrăm doar ultimele 4 mesaje din istoric
+            let recent_history = if !history.is_empty() {
+                let start = history.len().saturating_sub(4);
+                let formatted = history[start..]
+                    .iter()
+                    .map(|m| {
+                        let role_label = match m.role.as_str() {
+                            "user" => "Tu",
+                            "assistant" => "AI",
+                            other => other,
+                        };
+                        // Trunchiem mesajele foarte lungi (ex: fișiere întregi lipite în chat)
+                        let snippet: String = m.content.chars().take(500).collect();
+                        let ellipsis = if m.content.chars().count() > 500 { "..." } else { "" };
+                        format!("- {}: {}{}", role_label, snippet.replace('\n', " "), ellipsis)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                format!(
+                    "[ISTORIC RECENT AL CONVERSAȚIEI (ultimele {} mesaje)]:\n{}\n\n",
+                    history.len() - start,
+                    formatted
+                )
+            } else {
+                String::new()
+            };
+
+            let effective_query = if recent_history.is_empty() {
+                query.to_string()
+            } else {
+                format!("{}ÎNTREBAREA CURENTĂ:\n{}", recent_history, query)
+            };
+
+
+        let (answer, modified_files, did_run_sys_exec) = run_agent_loop(
+            &registry,
+            &ctx,
+            &effective_query,
+            vengine_hints.as_deref(),
+            project_persona,
+            event_tx,
+            |sys, prompt| async move {
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(AgentEvent::PromptSent {
+                        system: sys.clone(),
+                        prompt: prompt.clone(),
+                    });
+                }
+
+                match provider {
+                    LlmProvider::Ollama => self
+                        .call_ollama(Some(&sys), &[], &prompt, ollama_model, event_tx)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    LlmProvider::Google => {
+                        let contents = vec![GeminiContent {
+                            role: Some("user".to_string()),
+                            parts: vec![GeminiPart { text: prompt }],
+                        }];
+                        self.call_gemini(Some(&sys), contents)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                }
+            },
+        )
+
+        .await
+        .map_err(|e| -> BoxError { e.into() })?;
+
+        if did_run_sys_exec {
+            let indexer = crate::indexer::CodeIndexer::new(self.store.clone())
+                .with_event_tx(event_tx.cloned()); // <--- 1
+            let project_type = self
+                .store
+                .get_project(project_id)
+                .map(|p| p.project_type)
+                .unwrap_or_else(|| "c_code".to_string());
+            let parser = cortex_parser::parser_for_project_type(&project_type);
+
+            if let Err(e) = indexer
+                .index_and_store(project_id, &root_path.to_string_lossy(), parser.as_ref())
+                .await
+            {
+                crate::agent::emit_log(
+                    event_tx,
+                    format!("⚠️ [vEngine] Sincronizare post-sys_exec eșuată: {}", e),
+                ); // <--- 3
+            } else if let Some(tx) = event_tx {
+                let _ = tx.send(crate::agent::AgentEvent::Reindexed {
+                    files: vec!["(sync complet SHA-256)".to_string()],
+                });
+            }
+        } else if !modified_files.is_empty() {
+            let indexer = crate::indexer::CodeIndexer::new(self.store.clone())
+                .with_event_tx(event_tx.cloned()); // <--- 2
+            let project_type = self
+                .store
+                .get_project(project_id)
+                .map(|p| p.project_type)
+                .unwrap_or_else(|| "c_code".to_string());
+
+            let mut reindexed = Vec::new();
+            for rel_path in modified_files {
+                if let Err(e) = indexer
+                    .reindex_single_file(project_id, root_path, &rel_path, &project_type)
+                    .await
+                {
+                    crate::agent::emit_log(
+                        event_tx,
+                        format!("⚠️ [vEngine] Nu am putut reindexa '{}': {}", rel_path, e),
+                    ); // <--- 3
+                } else {
+                    reindexed.push(rel_path);
+                }
+            }
+
+            if !reindexed.is_empty() {
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(crate::agent::AgentEvent::Reindexed { files: reindexed });
+                }
+            }
+        }
+
+        Ok(answer)
+    }
+
+
+
+
+
+
 
     async fn load_chat_history(&self, project_id: i64) -> Result<Vec<ChatMessage>, BoxError> {
         let msgs = self
@@ -958,8 +1305,6 @@ impl RagChat {
         Ok(())
     }
 
-    /// Endpoint-ul apelat de `server.rs` (`POST /api/chat`) pentru clienții externi (ex. RED)
-    /// Endpoint-ul apelat de `server.rs` (`POST /api/chat`) pentru clienții externi (ex. RED)
     pub async fn ask_from_api(
         &self,
         project_id: i64,
@@ -968,6 +1313,30 @@ impl RagChat {
         ollama_model: Option<String>,
         active_file: Option<RemoteFilePayload>,
         mentioned_files: Vec<RemoteFilePayload>,
+    ) -> Result<ApiChatReply, BoxError> {
+        self.ask_from_api_with_events(
+            project_id,
+            query,
+            provider,
+            ollama_model,
+            active_file,
+            mentioned_files,
+            None,
+        )
+        .await
+    }
+
+    /// Endpoint-ul apelat de `server.rs` (`POST /api/chat`) pentru clienții externi (ex. RED)
+    /// Endpoint-ul apelat de `server.rs` (`POST /api/chat`) pentru clienții externi (ex. RED)
+    pub async fn ask_from_api_with_events(
+        &self,
+        project_id: i64,
+        query: &str,
+        provider: &str,
+        ollama_model: Option<String>,
+        active_file: Option<RemoteFilePayload>,
+        mentioned_files: Vec<RemoteFilePayload>,
+        event_tx: Option<std::sync::mpsc::Sender<AgentEvent>>,
     ) -> Result<ApiChatReply, BoxError> {
         let conversation_history = self.load_chat_history(project_id).await?;
 
@@ -978,6 +1347,42 @@ impl RagChat {
             _ => LlmProvider::Ollama,
         };
 
+        let project = self.store.list_projects()
+            .map_err(|e| -> BoxError { e.into() })?
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .ok_or("Proiectul nu a fost găsit")?;
+        let root_path = project.root_path.as_deref();
+
+        // >>> MODUL AGENT: verificăm ÎNAINTE ca active_file și mentioned_files să fie mutate
+        if active_file.is_none() && mentioned_files.is_empty() && !query.contains('@') {
+            if let Some(root_str) = root_path.as_deref() {
+                let root = Path::new(root_str);
+                if root.is_dir() {
+                    let answer = self
+                        .run_with_agent(
+                            project_id,
+                            root,
+                            query,
+                            &conversation_history,
+                            active_provider,
+                            ollama_model.as_deref(),
+                            project.system_prompt.as_deref(),
+                            event_tx.as_ref(), // <--- AICI era `None`
+                        )
+                        .await?;
+                    self.save_chat_exchange(project_id, query, &answer).await?;
+                    return Ok(ApiChatReply {
+                        answer,
+                        usage: TokenUsageDto::default(),
+                    });
+                }
+            }
+        }
+
+        if let Some(tx) = event_tx.as_ref() {
+            let _ = tx.send(AgentEvent::Log { message: "🧭 Caut contextul proiectului...".to_string() });
+        }
         let search_query = self
             .contextualize_query(
                 query,
@@ -987,11 +1392,6 @@ impl RagChat {
             )
             .await
             .unwrap_or_else(|_| query.to_string());
-
-        let root_path: Option<String> = self
-            .store
-            .get_project(project_id)
-            .and_then(|p| p.root_path);
 
         let mut full_files: Vec<(String, String)> = Vec::new();
         let mut seen_keys: HashSet<String> = HashSet::new();
@@ -1033,7 +1433,7 @@ impl RagChat {
             &context_list,
             &mut full_files,
             &mut seen_keys,
-            2,
+            4,
         );
 
         let filtered_chunks: Vec<String> = context_list
@@ -1072,6 +1472,8 @@ impl RagChat {
                 &conversation_history,
                 active_provider,
                 ollama_model.as_deref(),
+                project.system_prompt.as_deref(),
+                event_tx.as_ref(),
             )
             .await?;
 
@@ -1079,6 +1481,7 @@ impl RagChat {
 
         Ok(ApiChatReply { answer, usage })
     }
+
 
    async fn handle_command(
         &self,
@@ -1301,7 +1704,7 @@ impl RagChat {
                             };
                             let root_str = inferred.to_string_lossy().into_owned();
                             self.store
-                                .update_project_root(project.id, &root_str)
+                                .update_project_root(project.id, Some(&root_str))
                                 .map_err(|e| -> BoxError { e.into() })?;
                             root_str
                         }
@@ -1410,6 +1813,61 @@ impl RagChat {
                 }
             }
 
+            let project = match self.store.list_projects() {
+                Ok(projects) => match projects.into_iter().find(|p| p.id == project_id) {
+                    Some(project) => project,
+                    None => {
+                        eprintln!("Proiectul {} nu a fost găsit.", project_id);
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    eprintln!("Eroare la încărcarea proiectului: {}", error);
+                    continue;
+                }
+            };
+
+            // >>> MODUL AGENT: dacă nu sunt menționate fișiere cu '@', folosește uneltele
+            if !query.contains('@') {
+                if let Some(root_str) = project.root_path.as_deref() {
+                    let root = Path::new(root_str);
+                    if root.is_dir() {
+                        println!(
+                            "\n[Agent] Caut cu uneltele proiectului ({})...",
+                            active_provider.label()
+                        );
+                        match self
+                            .run_with_agent(
+                                project_id,
+                                root,
+                                query,
+                                &conversation_history,
+                                active_provider,
+                                None,
+                                project.system_prompt.as_deref(),
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(answer) => {
+                                println!("\n🤖 RĂSPUNS CORTEX:\n{}\n\n", answer);
+                                remember_exchange(&mut conversation_history, query, &answer);
+                                if let Err(error) = self
+                                    .save_chat_exchange(project_id, query, &answer)
+                                    .await
+                                {
+                                    eprintln!("Eroare la salvarea istoricului conversației: {}", error);
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                eprintln!("   ⚠️ Agentul nu a finalizat ({}); revin la RAG.", e);
+                            }
+                        }
+                    }
+                }
+            }
+
             println!("\n[1/2] Caut memorie semantică în vEngine...");
             if !conversation_history.is_empty() {
                 println!("   ⏳ Contextualizez întrebarea ({})...", active_provider.label());
@@ -1483,7 +1941,7 @@ impl RagChat {
                 &context_list,
                 &mut full_files,
                 &mut seen_keys,
-                2,
+                4,
             );
 
             let filtered_chunks: Vec<String> = context_list
@@ -1521,7 +1979,13 @@ impl RagChat {
                 active_provider.label()
             );
             match self
-                .generate_answer(&full_prompt, &conversation_history, active_provider, None)
+                .generate_answer(
+                    &full_prompt,
+                    &conversation_history,
+                    active_provider,
+                    None,
+                    project.system_prompt.as_deref(),
+                )
                 .await
             {
                 Ok(answer) => {
@@ -1577,9 +2041,34 @@ fn infer_root_path(paths: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        infer_root_path, is_clear_hist_command, remember_exchange, LlmProvider,
+        infer_root_path, is_clear_hist_command, rag_system_instruction, remember_exchange, LlmProvider,
         MAX_HISTORY_MESSAGES,
     };
+
+    #[test]
+    fn rag_uses_project_persona_or_default() {
+        let default = rag_system_instruction(None);
+        assert!(default.starts_with("Ești un inginer senior"));
+        assert_eq!(rag_system_instruction(Some(" \n")), default);
+        assert_eq!(rag_system_instruction(Some("Ești traducător.")), "Ești traducător.");
+    }
+
+    #[test]
+    fn rag_emits_system_prompt_and_conversation_for_ui() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let history = vec![super::ChatMessage {
+            role: "assistant".to_string(),
+            content: "răspuns anterior".to_string(),
+        }];
+        super::emit_rag_prompt(Some(&tx), "persona", &history, "întrebare");
+        match rx.recv().unwrap() {
+            super::AgentEvent::PromptSent { system, prompt } => {
+                assert_eq!(system, "persona");
+                assert_eq!(prompt, "=== assistant ===\nrăspuns anterior\n\n=== user ===\nîntrebare");
+            }
+            _ => panic!("expected prompt event"),
+        }
+    }
 
     #[test]
     fn parses_llm_provider_aliases() {
@@ -1639,3 +2128,4 @@ mod tests {
         assert_eq!(history.last().unwrap().content, "answer 10");
     }
 }
+
