@@ -19,6 +19,16 @@ use std::time::Duration;
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
+fn parse_retry_after_secs(err_msg: &str) -> Option<u64> {
+    let (_, retry) = err_msg.split_once("Please retry in ")?;
+    let (seconds, _) = retry.split_once('s')?;
+    let seconds = seconds.parse::<f64>().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some((seconds.ceil() as u64).saturating_add(1).min(65))
+}
+
 fn rag_system_instruction(project_persona: Option<&str>) -> &str {
     project_persona.filter(|s| !s.trim().is_empty()).unwrap_or(
         "Ești un inginer senior de software. Răspunde ÎNTOTDEAUNA în limba română, concis, direct și tehnic. Folosește EXCLUSIV tipurile, variabilele, convențiile și funcțiile care apar explicit în CONTEXT DIN PROIECT. Este STRICT INTERZIS să inventezi funcții, structuri sau fișiere care nu există în context și să repeți același sfat generic la mai multe puncte. Dacă o bucată de cod lipsește din context, menționează exact ce lipsește."
@@ -563,12 +573,16 @@ impl RagChat {
 
                     let code = status.as_u16();
                     if (code == 503 || code == 429) && attempt < max_attempts {
-                        let wait = attempt * 2;
+                        let wait = if code == 429 {
+                            parse_retry_after_secs(&err_msg).unwrap_or(32)
+                        } else {
+                            attempt * 2
+                        };
                         eprintln!(
                             "   ⏳ [GEMINI] Eroare temporară ({}). Reîncerc în {}s ({}/{})...",
                             status, wait, attempt, max_attempts
                         );
-                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                         continue;
                     }
 
@@ -582,7 +596,7 @@ impl RagChat {
                             "   ⏳ [GEMINI] Eroare rețea ({}). Reîncerc în {}s ({}/{})...",
                             last_err, wait, attempt, max_attempts
                         );
-                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                         continue;
                     }
                 }
@@ -1205,6 +1219,15 @@ impl RagChat {
                             .map_err(|e| e.to_string())
                     }
                 }
+            },
+            |system_instruction, question| async move {
+                let contents = vec![GeminiContent {
+                    role: Some("user".to_string()),
+                    parts: vec![GeminiPart { text: question }],
+                }];
+                self.call_gemini(Some(&system_instruction), contents)
+                    .await
+                    .map_err(|e| e.to_string())
             },
         )
 
@@ -2041,9 +2064,18 @@ fn infer_root_path(paths: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        infer_root_path, is_clear_hist_command, rag_system_instruction, remember_exchange, LlmProvider,
+        infer_root_path, is_clear_hist_command, parse_retry_after_secs, rag_system_instruction, remember_exchange, LlmProvider,
         MAX_HISTORY_MESSAGES,
     };
+
+    #[test]
+    fn parses_gemini_retry_delay_with_buffer_and_limit() {
+        assert_eq!(parse_retry_after_secs("Please retry in 31.33113392s."), Some(33));
+        assert_eq!(parse_retry_after_secs("Please retry in 120s."), Some(65));
+        assert_eq!(parse_retry_after_secs("Please retry in -1s."), None);
+        assert_eq!(parse_retry_after_secs("Please retry in NaNs."), None);
+        assert_eq!(parse_retry_after_secs("Quota exceeded."), None);
+    }
 
     #[test]
     fn rag_uses_project_persona_or_default() {

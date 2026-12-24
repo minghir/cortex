@@ -6,6 +6,7 @@ pub mod sys_exec;
 pub mod write_file;
 pub mod remember_history;
 pub mod web_search;
+pub mod fetch_url;
 
 
 use crate::vengine_store::VEngineStore;
@@ -117,6 +118,7 @@ impl ToolRegistry {
         reg.register(write_file::WriteFileTool);
         reg.register(remember_history::RememberHistoryTool);
         reg.register(web_search::WebSearchTool::duckduckgo());
+        reg.register(fetch_url::FetchUrlTool);
         reg
     }
 
